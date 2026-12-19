@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from typing import Any
 
 
@@ -16,6 +17,14 @@ def format_bytes(value: Any) -> str:
             return f"{n:.1f} {unit}"
         n /= 1024
     return f"{n:.1f} TiB"
+
+
+def _finite_number(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
 
 
 def _bar(percent: float, width: int = 24) -> str:
@@ -60,7 +69,7 @@ def text_report(snapshot: dict[str, Any], findings: list[dict[str, Any]],
 
 
 def _svg_sparkline(values: list[float], label: str, width: int = 680, height: int = 120) -> str:
-    vals = values[-120:]
+    vals = [_finite_number(value) for value in values[-120:]]
     if not vals:
         vals = [0.0]
     maximum = max(100.0, max(vals))
@@ -78,19 +87,22 @@ def html_report(snapshot: dict[str, Any], findings: list[dict[str, Any]], histor
                 baseline_deltas: list[dict[str, Any]] | None = None) -> str:
     history = history or [snapshot]
     charts = "".join([
-        _svg_sparkline([float(s.get("cpu", {}).get("utilization_percent") or 0) for s in history], "CPU busy (%)"),
-        _svg_sparkline([float(s.get("memory", {}).get("used_percent") or 0) for s in history], "RAM used (%)"),
-        _svg_sparkline([float(s.get("memory", {}).get("pressure", {}).get("some", {}).get("avg10") or 0) for s in history], "Memory PSI some avg10 (%)"),
-        _svg_sparkline([float(s.get("disk", {}).get("pressure", {}).get("some", {}).get("avg10") or 0) for s in history], "I/O PSI some avg10 (%)")])
+        _svg_sparkline([_finite_number(s.get("cpu", {}).get("utilization_percent")) for s in history], "CPU busy (%)"),
+        _svg_sparkline([_finite_number(s.get("memory", {}).get("used_percent")) for s in history], "RAM used (%)"),
+        _svg_sparkline([_finite_number(s.get("memory", {}).get("pressure", {}).get("some", {}).get("avg10")) for s in history], "Memory PSI some avg10 (%)"),
+        _svg_sparkline([_finite_number(s.get("disk", {}).get("pressure", {}).get("some", {}).get("avg10")) for s in history], "I/O PSI some avg10 (%)")])
     finding_html = "".join(f'<article class="finding {html.escape(f["severity"])}"><h3>{html.escape(f["severity"].upper())} · {html.escape(f["title"])}</h3><p>{html.escape(f["summary"])}</p><h4>Measured facts</h4><ul>{"".join("<li>"+html.escape(x)+"</li>" for x in f["evidence"]["measured_facts"])}</ul><h4>Correlations</h4><ul>{"".join("<li>"+html.escape(x)+"</li>" for x in f["evidence"]["statistical_correlations"])}</ul><h4>Unverified hypotheses</h4><ul>{"".join("<li>"+html.escape(x)+"</li>" for x in f["evidence"]["unverified_hypotheses"])}</ul></article>' for f in findings)
     if not findings:
         finding_html = '<p>No configured investigation threshold was crossed. This does not prove the absence of a performance problem.</p>'
-    regressions = "".join(f'<li>{html.escape(x["metric"])}: baseline {x["baseline"]}, current {x["current"]}, delta +{x["delta"]}</li>' for x in (baseline_deltas or []))
-    ts = __import__('datetime').datetime.fromtimestamp(snapshot.get('timestamp', 0)).astimezone().isoformat(timespec='seconds')
+    regressions = "".join(f'<li>{html.escape(str(x["metric"]))}: baseline {html.escape(str(x["baseline"]))}, current {html.escape(str(x["current"]))}, delta +{html.escape(str(x["delta"]))}</li>' for x in (baseline_deltas or []))
+    try:
+        ts = __import__('datetime').datetime.fromtimestamp(_finite_number(snapshot.get('timestamp'))).astimezone().isoformat(timespec='seconds')
+    except (OverflowError, OSError, ValueError):
+        ts = "unknown time"
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Resource Autopsy report</title><style>
 :root{{color-scheme:dark;--bg:#0b1220;--panel:#111c2e;--muted:#9aaac0;--text:#e7eef8;--line:#27364b}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}}main{{max-width:1080px;margin:auto;padding:32px 20px}}h1{{font-size:2rem;margin:0}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin:22px 0}}.panel,.chart,.finding{{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}}.charts{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}}svg{{width:100%;height:auto}}.finding{{margin:12px 0}}.finding.critical{{border-left:4px solid #fb7185}}.finding.high{{border-left:4px solid #f59e0b}}.finding.medium{{border-left:4px solid #60a5fa}}.finding.info{{border-left:4px solid #64748b}}h2{{margin-top:32px}}h3{{margin:0 0 8px}}h4{{margin:14px 0 4px;color:var(--muted)}}ul{{margin-top:4px}}footer{{margin-top:36px;color:var(--muted);font-size:.9rem}}</style></head><body><main>
-<h1>Resource Autopsy</h1><p class="muted">{html.escape(snapshot.get('host',{}).get('hostname','unknown'))} · {html.escape(ts)} · kernel {html.escape(snapshot.get('host',{}).get('kernel','unknown'))}</p>
-<div class="grid"><section class="panel"><h3>CPU busy</h3><strong>{snapshot.get('cpu',{}).get('utilization_percent','n/a')}%</strong><p class="muted">Run queue {snapshot.get('cpu',{}).get('run_queue','n/a')}</p></section><section class="panel"><h3>RAM used</h3><strong>{snapshot.get('memory',{}).get('used_percent','n/a')}%</strong><p class="muted">{format_bytes(snapshot.get('memory',{}).get('used_bytes'))} / {format_bytes(snapshot.get('memory',{}).get('MemTotal'))}</p></section><section class="panel"><h3>Memory PSI</h3><strong>{snapshot.get('memory',{}).get('pressure',{}).get('some',{}).get('avg10','n/a')}%</strong><p class="muted">avg10 task stall time</p></section></div>
+<h1>Resource Autopsy</h1><p class="muted">{html.escape(str(snapshot.get('host',{}).get('hostname','unknown')))} · {html.escape(ts)} · kernel {html.escape(str(snapshot.get('host',{}).get('kernel','unknown')))}</p>
+<div class="grid"><section class="panel"><h3>CPU busy</h3><strong>{html.escape(str(snapshot.get('cpu',{}).get('utilization_percent','n/a')))}%</strong><p class="muted">Run queue {html.escape(str(snapshot.get('cpu',{}).get('run_queue','n/a')))}</p></section><section class="panel"><h3>RAM used</h3><strong>{html.escape(str(snapshot.get('memory',{}).get('used_percent','n/a')))}%</strong><p class="muted">{format_bytes(snapshot.get('memory',{}).get('used_bytes'))} / {format_bytes(snapshot.get('memory',{}).get('MemTotal'))}</p></section><section class="panel"><h3>Memory PSI</h3><strong>{html.escape(str(snapshot.get('memory',{}).get('pressure',{}).get('some',{}).get('avg10','n/a')))}%</strong><p class="muted">avg10 task stall time</p></section></div>
 <h2>Historical trends</h2><div class="charts">{charts}</div><h2>Investigation</h2>{finding_html}<h2>Baseline regression candidates</h2><ul>{regressions or '<li>No baseline regression threshold crossed or no baseline available.</li>'}</ul>
 <footer>Resource Autopsy separates measured facts from correlations and unverified hypotheses. Thresholds are heuristics, not causal proof. Per-process network byte attribution is not available in the procfs backend.</footer></main></body></html>'''
 

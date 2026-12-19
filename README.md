@@ -2,7 +2,7 @@
 
 **Find evidence for why a Linux machine is slow.** Resource Autopsy samples Linux kernel interfaces, correlates resource pressure, retains history and emits investigations that explicitly distinguish measured facts from correlations and hypotheses.
 
-> Status: early, usable implementation (`0.1.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
+> Status: early, usable implementation (`0.2.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
 
 ## What it measures
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | CPU | Aggregate and per-core busy time, process CPU rate, context-switch/fork rates, runnable and blocked queues, load average, CPU PSI | `/proc/stat`, `/proc/loadavg`, `/proc/[pid]/*`, `/proc/pressure/cpu` |
 | Memory | RAM and swap, per-process RSS/virtual size, page-fault and swap activity, reclaim counters, OOM counter deltas, memory PSI | `/proc/meminfo`, `/proc/vmstat`, `/proc/[pid]/status`, `/proc/pressure/memory` |
-| Cgroups | v2 memory current/maximum/peak/events, CPU quota and throttling counters, I/O stats | `/proc/self/cgroup`, `/sys/fs/cgroup` |
+| Cgroups | v2 and v1 memory current/maximum/peak/events, CPU quota and throttling counters, CPU accounting and blkio service data where mounted | `/proc/self/cgroup`, `/proc/self/mountinfo`, cgroupfs |
 | Storage | Block-device read/write throughput, operation rate, busy time, mean read/write completion latency, filesystem capacity, I/O PSI | `/proc/diskstats`, `/proc/mounts`, `statvfs`, `/proc/pressure/io` |
 | Network | Per-interface byte rates, packet errors/drops, TCP states and retransmission counters; optional process socket-owner mapping | `/proc/net/dev`, `/proc/net/snmp`, `/proc/net/netstat`, `/proc/net/tcp*`, `/proc/PID/fd` |
 
@@ -85,7 +85,7 @@ The default database is `${XDG_STATE_HOME:-~/.local/state}/resource-autopsy/hist
 
 The collector reads counters twice over a short configurable sampling window. Rates are computed from counter deltas, not guessed from cumulative counters. `monitor` persists compressed timestamped samples in SQLite. `compare` describes changes between recorded points; `baseline` stores median values to reduce sensitivity to outliers.
 
-The rule engine looks for patterns such as high CPU utilization together with a queued run queue or CPU PSI, memory PSI stalls, simultaneous swap traffic and memory pressure, OOM counter increments, I/O PSI/device busy time, filesystem capacity pressure, high context-switch activity with runnable work, cgroup CPU throttling, cgroup memory limits and growing process RSS across repeated samples.
+The rule engine looks for patterns such as high CPU utilization together with a queued run queue or CPU PSI, per-process scheduler run-queue wait deltas from `/proc/PID/schedstat`, memory PSI stalls, simultaneous swap traffic and memory pressure, OOM counter increments, I/O PSI/device busy time, filesystem capacity pressure, high context-switch activity with runnable work, cgroup CPU throttling, cgroup memory limits and growing process RSS across repeated samples. With at least eight observations over 30 seconds, it also reports strong Pearson co-movement between selected resource signals. These temporal correlations are descriptive only: they do not establish direction or causality.
 
 Each finding includes:
 
@@ -101,10 +101,10 @@ Thresholds are transparent heuristics. A full filesystem does not prove current 
 - Ordinary users can collect host-level procfs counters on standard Linux configurations. No permanent root privileges are requested.
 - `/proc` mounted with `hidepid`, container PID namespaces, restricted `/proc/[pid]/io`, cgroup namespaces and LSM policy can reduce visibility.
 - PSI is available on supported kernels/configurations; absent files are reported as unsupported rather than replaced with fabricated values.
-- Cgroup v2 is read when exposed for the collector's current cgroup. Cgroup v1 controller-specific paths are not yet decoded.
+- Cgroup v2 is read when exposed for the collector's current cgroup. Cgroup v1 memory, CPU/cpuacct and blkio controllers are decoded when their mounts and controller files are visible. Hybrid/misconfigured hierarchies or nonstandard mount layouts may expose only part of the data.
 - Network interface throughput and TCP retransmission counters are system-wide. Optional `--network-attribution` maps visible socket inodes to selected PIDs through `/proc/PID/fd`; it reports TCP/UDP socket ownership counts, not per-process network byte throughput. Per-process byte attribution is not implemented.
 - OOM evidence is based on vmstat/cgroup event counter deltas. It does not identify the victim PID or replace kernel/service logs.
-- Process records are bounded to a configurable maximum (default 200, hard maximum 10,000). Processes can start or exit during sampling; PID plus start-time identity avoids attributing counters across PID reuse.
+- Process records retained in snapshots are bounded by `--process-limit` (default 200, hard maximum 10,000); the lightweight procfs PID scan itself is capped at 20,000 by default. Processes can start or exit during sampling; PID plus start-time identity avoids attributing counters across PID reuse. Per-process scheduler wait is available only for processes retained in consecutive samples and kernels exposing `/proc/PID/schedstat`.
 - Device utilization and average completion latency are derived from `/proc/diskstats` deltas where the kernel provides those fields. Device-mapper, RAID, virtual disks and network filesystems can make attribution ambiguous.
 - An eBPF collector backend, tracepoint probes, scheduler latency histograms, lock profiling and precise per-process network accounting are not currently implemented. The `doctor` command reports eBPF as optional/not enabled.
 - The sampler itself consumes CPU and memory. Keep collection intervals sensible on overloaded hosts; use 2–5 seconds for routine monitoring and short intervals only during focused diagnosis. `sample.collection_seconds` exposes the time spent in a sample. `autopsy benchmark` measures in-process CPU duty, peak RSS and serialized snapshot size; it is a practical estimate, not an isolated hardware benchmark.

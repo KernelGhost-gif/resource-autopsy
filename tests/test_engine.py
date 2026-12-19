@@ -59,10 +59,13 @@ class InvestigationTests(unittest.TestCase):
         current = sample(cpu=99)
         current["host"] = {"hostname": "<host>"}
         current["cpu"]["run_queue"] = 12
+        current["memory"]["pressure"]["some"]["avg10"] = "<script>bad()</script>"
         findings = investigate(current)
         html = html_report(current, findings, [current])
         text = text_report(current, findings)
         self.assertIn("&lt;host&gt;", html)
+        self.assertIn("&lt;script&gt;bad()&lt;/script&gt;", html)
+        self.assertNotIn("<script>bad()</script>", html)
         self.assertIn("CPU saturation", text)
         self.assertIn("Measured facts", html)
 
@@ -74,6 +77,33 @@ class InvestigationTests(unittest.TestCase):
         finding = next(x for x in investigate(current) if x["code"] == "network-interface-loss")
         self.assertIn("eth0", finding["evidence"]["measured_facts"][0])
         self.assertTrue(finding["evidence"]["inferred_causes"])
+
+    def test_temporal_correlations_are_reported_as_non_causal(self):
+        rows = []
+        for i in range(10):
+            row = sample(ts=100 + i * 5, mem_psi=float(i), io_psi=float(i * 2))
+            rows.append(row)
+        findings = investigate(rows[-1], rows[-2], rows)
+        finding = next(x for x in findings if x["code"] == "temporal-correlations")
+        self.assertTrue(finding["evidence"]["statistical_correlations"])
+        self.assertIn("caused", finding["summary"])
+        self.assertEqual(finding["confidence"], "low")
+
+    def test_scheduler_runqueue_wait_uses_pid_incarnation_and_deltas(self):
+        previous = sample(ts=100)
+        current = sample(ts=105)
+        previous["processes"] = [{"pid": 44, "starttime_ticks": 99, "name": "worker",
+                                  "schedstat_runtime_ns": 1000000000, "schedstat_wait_ns": 0,
+                                  "schedstat_timeslices": 10}]
+        current["processes"] = [{"pid": 44, "starttime_ticks": 99, "name": "worker",
+                                 "schedstat_runtime_ns": 1200000000, "schedstat_wait_ns": 100000000,
+                                 "schedstat_timeslices": 20}]
+        findings = investigate(current, previous, [previous, current])
+        finding = next(x for x in findings if x["code"] == "scheduler-runqueue-wait")
+        self.assertIn("100.0 ms", finding["evidence"]["measured_facts"][0])
+        # A recycled PID must not inherit the previous process's scheduler counters.
+        current["processes"][0]["starttime_ticks"] = 100
+        self.assertNotIn("scheduler-runqueue-wait", [x["code"] for x in investigate(current, previous)])
 
 
 if __name__ == "__main__":

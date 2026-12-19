@@ -64,10 +64,14 @@ class CollectorParsingTests(unittest.TestCase):
             (p / "stat").write_text("123 (worker (pool)) " + " ".join(tail) + "\n")
             (p / "status").write_text("VmSize:\t4096 kB\nThreads:\t3\nvoluntary_ctxt_switches:\t4\nnonvoluntary_ctxt_switches:\t2\n")
             (p / "io").write_text("read_bytes: 100\nwrite_bytes: 200\n")
+            (p / "schedstat").write_text("500000000 25000000 150\n")
             rows = read_processes(root)
         self.assertEqual(rows[0]["name"], "worker (pool)")
         self.assertEqual(rows[0]["threads"], 3)
         self.assertEqual(rows[0]["read_bytes"], 100)
+        self.assertEqual(rows[0]["schedstat_runtime_ns"], 500000000)
+        self.assertEqual(rows[0]["schedstat_wait_ns"], 25000000)
+        self.assertEqual(rows[0]["schedstat_timeslices"], 150)
 
     def test_process_limit_bounds_retained_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,6 +133,55 @@ class CollectorParsingTests(unittest.TestCase):
         self.assertFalse(attribution["traffic_bytes_available"])
         self.assertEqual(attribution["owners"][0]["tcp"], 1)
         self.assertEqual(processes[0]["network_sockets"]["tcp"], 1)
+
+    def test_cgroup_v1_memory_cpu_and_blkio_controllers(self):
+        from resource_autopsy.collectors import _cgroups
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proc = base / "proc"
+            sysroot = base / "sys"
+            (proc / "self").mkdir(parents=True)
+            (proc / "self" / "cgroup").write_text("2:memory:/docker/app\n3:cpu,cpuacct:/docker/app\n4:blkio:/docker/app\n")
+            mounts = []
+            for idx, controller in enumerate(("memory", "cpu,cpuacct", "blkio"), 30):
+                mount = sysroot / "fs" / "cgroup" / controller.replace(",", "_")
+                target = mount / "docker" / "app"
+                target.mkdir(parents=True)
+                mounts.append(f"{idx} 20 0:{idx} / {mount} rw,nosuid - cgroup cgroup rw,{controller}")
+            (proc / "self" / "mountinfo").write_text("\n".join(mounts) + "\n")
+            mem = sysroot / "fs" / "cgroup" / "memory" / "docker" / "app"
+            (mem / "memory.usage_in_bytes").write_text("1500000\n")
+            (mem / "memory.limit_in_bytes").write_text("2000000\n")
+            (mem / "memory.max_usage_in_bytes").write_text("1750000\n")
+            (mem / "memory.failcnt").write_text("2\n")
+            (mem / "memory.stat").write_text("cache 1000\nrss 2000\n")
+            cpu = sysroot / "fs" / "cgroup" / "cpu_cpuacct" / "docker" / "app"
+            (cpu / "cpu.stat").write_text("nr_periods 100\nnr_throttled 25\nthrottled_time 900000\n")
+            (cpu / "cpu.cfs_quota_us").write_text("50000\n")
+            (cpu / "cpu.cfs_period_us").write_text("100000\n")
+            (cpu / "cpuacct.usage").write_text("987654321\n")
+            (cpu / "cpuacct.stat").write_text("user 20\nsystem 10\n")
+            blk = sysroot / "fs" / "cgroup" / "blkio" / "docker" / "app"
+            (blk / "blkio.throttle.io_service_bytes").write_text("8:0 Read 1024\n8:0 Write 2048\n")
+            result = _cgroups(proc, sysroot)
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["memory_current"], 1500000)
+        self.assertEqual(result["memory_max"], 2000000)
+        self.assertEqual(result["memory_events"]["failcnt"], 2)
+        self.assertEqual(result["cpu_stat"]["nr_throttled"], 25)
+        self.assertEqual(result["cpu_max"], "50000 100000")
+        self.assertIn("blkio", result["controllers"])
+
+    def test_detailed_process_scan_has_hard_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pid in range(1, 8):
+                p = root / str(pid)
+                p.mkdir()
+                tail = ["S", "1", "1", "0", "-1", "0", "0", "0", "0", "0", "0", "10", "5", "0", "0", "20", "0", "1", "0", "999", "4096", str(pid)]
+                (p / "stat").write_text(f"{pid} (p{pid}) " + " ".join(tail) + "\\n")
+            rows = read_processes(root, limit=7, max_scan=3)
+        self.assertEqual(len(rows), 3)
 
 
 if __name__ == "__main__":

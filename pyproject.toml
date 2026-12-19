@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "resource-autopsy"
-version = "0.1.0"
+version = "0.2.0"
 description = "Evidence-backed Linux resource diagnostics and performance investigations"
 readme = "README.md"
 requires-python = ">=3.10"

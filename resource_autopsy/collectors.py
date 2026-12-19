@@ -183,6 +183,10 @@ def _parse_proc_stat(pid: int, proc: Path, details: bool = True) -> dict[str, An
             if ":" in line:
                 key, value = line.split(":", 1)
                 status[key] = value.strip()
+    sched = _read(base / "schedstat").split() if details else []
+    sched_runtime_ns = _int(sched[0]) if len(sched) > 0 else 0
+    sched_wait_ns = _int(sched[1]) if len(sched) > 1 else 0
+    sched_timeslices = _int(sched[2]) if len(sched) > 2 else 0
     io = {}
     for line in _read(base / "io").splitlines():
         parts = line.split(":", 1)
@@ -200,6 +204,9 @@ def _parse_proc_stat(pid: int, proc: Path, details: bool = True) -> dict[str, An
             "threads": _int(status.get("Threads", "0")) if details else 0,
             "voluntary_ctxt_switches": _int(status.get("voluntary_ctxt_switches", "0")) if details else 0,
             "nonvoluntary_ctxt_switches": _int(status.get("nonvoluntary_ctxt_switches", "0")) if details else 0,
+            "schedstat_runtime_ns": sched_runtime_ns if details else 0,
+            "schedstat_wait_ns": sched_wait_ns if details else 0,
+            "schedstat_timeslices": sched_timeslices if details else 0,
             "read_bytes": io.get("read_bytes", 0), "write_bytes": io.get("write_bytes", 0),
             "cmdline": (_read(base / "cmdline").replace("\0", " ").strip()[:512] or name[:256]) if details else name[:256]}
 
@@ -211,6 +218,7 @@ def _parse_kb(raw: str) -> int:
 
 def read_process_counters(proc: Path, max_processes: int = 20000) -> tuple[list[dict[str, Any]], int, bool]:
     """Read lightweight stat+I/O counters, with a hard cap on retained process records."""
+    max_processes = max(1, min(int(max_processes), 100000))
     rows = []
     seen = 0
     truncated = False
@@ -230,18 +238,26 @@ def read_process_counters(proc: Path, max_processes: int = 20000) -> tuple[list[
     return rows, seen, truncated
 
 
-def read_processes(proc: Path, limit: int = 200) -> list[dict[str, Any]]:
+def read_processes(proc: Path, limit: int = 200, max_scan: int = 20000) -> list[dict[str, Any]]:
+    """Read detailed process records with independent output and scan bounds."""
+    limit = max(1, min(int(limit), 10000))
+    max_scan = max(1, min(int(max_scan), 100000))
     rows = []
+    scanned = 0
     try:
-        entries = (p for p in proc.iterdir() if p.name.isdigit())
-        for p in entries:
-            row = _parse_proc_stat(int(p.name), proc)
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            scanned += 1
+            if scanned > max_scan:
+                break
+            row = _parse_proc_stat(int(entry.name), proc)
             if row:
                 rows.append(row)
     except OSError:
         pass
     rows.sort(key=lambda r: (r["rss_bytes"], r["utime_ticks"]), reverse=True)
-    return rows[:max(1, min(limit, 10000))]
+    return rows[:limit]
 
 
 def _process_rates(before: list[dict[str, Any]], after: list[dict[str, Any]], elapsed: float) -> list[dict[str, Any]]:
@@ -326,17 +342,95 @@ def _tcp_states(proc: Path) -> dict[str, int]:
     return states
 
 
+def _mount_unescape(value: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+
+
+def _cgroup_mounts(proc: Path) -> list[dict[str, Any]]:
+    """Discover cgroup mountpoints and the subtree represented by each mount."""
+    known = {"cpu", "cpuacct", "memory", "blkio", "cpuset", "devices", "freezer",
+             "pids", "net_cls", "net_prio", "hugetlb", "perf_event", "rdma"}
+    mounts: list[dict[str, Any]] = []
+    for line in _read(proc / "self" / "mountinfo").splitlines():
+        fields = line.split()
+        try:
+            sep = fields.index("-")
+            fs_type = fields[sep + 1]
+            if fs_type not in ("cgroup", "cgroup2"):
+                continue
+            options = set(fields[5].split(",")) | set(fields[sep + 3].split(","))
+            controllers = options & known
+            mounts.append({"version": 2 if fs_type == "cgroup2" else 1,
+                           "root": _mount_unescape(fields[3]),
+                           "mountpoint": _mount_unescape(fields[4]),
+                           "controllers": controllers})
+        except (ValueError, IndexError):
+            continue
+    if mounts:
+        return mounts
+    # Older/minimal proc fixtures may expose only /proc/mounts.
+    for line in _read(proc / "mounts").splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[2] not in ("cgroup", "cgroup2"):
+            continue
+        options = set(fields[3].split(","))
+        mounts.append({"version": 2 if fields[2] == "cgroup2" else 1,
+                       "root": "/", "mountpoint": _mount_unescape(fields[1]),
+                       "controllers": options & known})
+    return mounts
+
+
+def _cgroup_target(mount: dict[str, Any], cgroup_path: str) -> Path | None:
+    from pathlib import PurePosixPath
+    cg = PurePosixPath(cgroup_path)
+    root = PurePosixPath(mount.get("root", "/"))
+    if not cg.is_absolute() or ".." in cg.parts or ".." in root.parts:
+        return None
+    # In a cgroup namespace, /proc/self/cgroup commonly reports "/" while
+    # mountinfo.root points at the host subtree that is mounted as the namespace root.
+    if str(cg) == "/":
+        relative = PurePosixPath(".")
+    elif str(root) == "/":
+        relative = cg.relative_to("/")
+    elif cg == root:
+        relative = PurePosixPath(".")
+    elif root in cg.parents:
+        relative = cg.relative_to(root)
+    else:
+        return None
+    target = Path(mount["mountpoint"])
+    if str(relative) != ".":
+        target = target.joinpath(*relative.parts)
+    return target
+
+
+def _key_values(text: str) -> dict[str, int]:
+    result = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            result[parts[0]] = _int(parts[1])
+    return result
+
+
 def _cgroups(proc: Path, sys: Path) -> dict[str, Any]:
     lines = _read(proc / "self" / "cgroup").splitlines()
-    v2_path = next((line.split("::", 1)[1] for line in lines if "::" in line), None)
-    result: dict[str, Any] = {"version": 2 if v2_path is not None else (1 if lines else None)}
-    if v2_path is not None:
-        root = sys / "fs" / "cgroup"
-        rel = Path(v2_path.lstrip("/"))
-        # Reject traversal and keep reads within the cgroup mount.
-        if ".." not in rel.parts:
-            target = root / rel
-            result["path"] = v2_path
+    entries = []
+    unified_path = None
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        if parts[1] == "":
+            unified_path = parts[2]
+        else:
+            entries.append({"controllers": set(parts[1].split(",")), "path": parts[2]})
+    if unified_path is not None:
+        result: dict[str, Any] = {"version": 2, "path": unified_path}
+        mounts = [m for m in _cgroup_mounts(proc) if m["version"] == 2]
+        mount = mounts[0] if mounts else {"root": "/", "mountpoint": str(sys / "fs" / "cgroup")}
+        target = _cgroup_target(mount, unified_path)
+        if target is not None:
             for key, filename in (("memory_current", "memory.current"), ("memory_max", "memory.max"),
                                   ("memory_peak", "memory.peak"), ("memory_events", "memory.events"),
                                   ("cpu_stat", "cpu.stat"), ("cpu_max", "cpu.max"),
@@ -348,16 +442,90 @@ def _cgroups(proc: Path, sys: Path) -> dict[str, Any]:
                     result[key] = _int(raw)
                 elif key == "memory_max":
                     result[key] = None if raw == "max" else _int(raw)
-                elif key == "memory_events":
-                    result[key] = {p[0]: _int(p[1]) for line in raw.splitlines() if len(p := line.split()) == 2}
-                elif key == "cpu_stat":
-                    result[key] = {p[0]: _int(p[1]) for line in raw.splitlines() if len(p := line.split()) == 2}
+                elif key in ("memory_events", "cpu_stat"):
+                    result[key] = _key_values(raw)
                 elif key == "cpu_max":
                     result[key] = raw
                 else:
                     result[key] = raw.splitlines()[:64]
-    return result
+        return result
 
+    result = {"version": 1 if entries else None, "controllers": {}}
+    mounts = [m for m in _cgroup_mounts(proc) if m["version"] == 1]
+    if not entries or not mounts:
+        return result
+
+    def find_controller(controller: str) -> tuple[dict[str, Any], str] | None:
+        for entry in entries:
+            if controller not in entry["controllers"]:
+                continue
+            for mount in mounts:
+                if controller in mount["controllers"]:
+                    return mount, entry["path"]
+        return None
+
+    memory_match = find_controller("memory")
+    if memory_match:
+        mount, path = memory_match
+        target = _cgroup_target(mount, path)
+        if target is not None:
+            memory: dict[str, Any] = {"path": path}
+            usage = _read(target / "memory.usage_in_bytes").strip()
+            limit = _read(target / "memory.limit_in_bytes").strip()
+            peak = _read(target / "memory.max_usage_in_bytes").strip()
+            failcnt = _read(target / "memory.failcnt").strip()
+            if usage:
+                memory["memory_current"] = _int(usage)
+            if limit:
+                parsed_limit = _int(limit)
+                # Kernel reports a very large sentinel for an unlimited v1 limit.
+                memory["memory_max"] = None if parsed_limit >= (1 << 60) else parsed_limit
+            if peak:
+                memory["memory_peak"] = _int(peak)
+            events = {}
+            if failcnt:
+                events["failcnt"] = _int(failcnt)
+            oom = _key_values(_read(target / "memory.oom_control"))
+            if "oom_kill" in oom:
+                events["oom_kill"] = oom["oom_kill"]
+            memory["memory_events"] = events
+            memory["memory_stat"] = _key_values(_read(target / "memory.stat"))
+            result["controllers"]["memory"] = memory
+            result.update({k: v for k, v in memory.items() if k.startswith("memory_")})
+
+    cpu_match = find_controller("cpu")
+    if cpu_match:
+        mount, path = cpu_match
+        target = _cgroup_target(mount, path)
+        if target is not None:
+            cpu_stat = _key_values(_read(target / "cpu.stat"))
+            quota = _read(target / "cpu.cfs_quota_us").strip()
+            period = _read(target / "cpu.cfs_period_us").strip()
+            if cpu_stat:
+                result["cpu_stat"] = cpu_stat
+            if quota and period:
+                q, p = _int(quota, -1), _int(period)
+                result["cpu_max"] = "max " + str(p) if q < 0 else f"{q} {p}"
+            result["controllers"]["cpu"] = {"path": path, "cpu_stat": cpu_stat,
+                "cpu_quota_us": _int(quota, -1), "cpu_period_us": _int(period)}
+
+    cpuacct_match = find_controller("cpuacct")
+    if cpuacct_match:
+        mount, path = cpuacct_match
+        target = _cgroup_target(mount, path)
+        if target is not None:
+            result["controllers"]["cpuacct"] = {"path": path,
+                "usage_ns": _int(_read(target / "cpuacct.usage").strip()),
+                "stat": _key_values(_read(target / "cpuacct.stat"))}
+
+    blkio_match = find_controller("blkio")
+    if blkio_match:
+        mount, path = blkio_match
+        target = _cgroup_target(mount, path)
+        if target is not None:
+            raw = _read(target / "blkio.throttle.io_service_bytes") or _read(target / "blkio.io_service_bytes")
+            result["controllers"]["blkio"] = {"path": path, "io_service_bytes": raw.splitlines()[:128]}
+    return result
 
 def _filesystems(proc: Path = Path("/proc")) -> list[dict[str, Any]]:
     result = []

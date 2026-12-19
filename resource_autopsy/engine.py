@@ -26,6 +26,96 @@ def _finding(code: str, severity: str, title: str, summary: str,
             "unverified_hypotheses": hypotheses or []}}
 
 
+
+def temporal_correlations(history: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Find strong co-movement in recorded metrics; this is descriptive, not causal."""
+    rows = history or []
+    if len(rows) < 8:
+        return []
+    timestamps = [_number(row.get("timestamp")) for row in rows]
+    window = max(timestamps) - min(timestamps)
+    if window < 30:
+        return []
+
+    def metric(row: dict[str, Any], name: str) -> float:
+        if name == "cpu_busy":
+            return _number(row.get("cpu", {}).get("utilization_percent"))
+        if name == "run_queue":
+            return _number(row.get("cpu", {}).get("run_queue"))
+        if name == "memory_psi":
+            return _psi(row, "memory")
+        if name == "io_psi":
+            return _psi(row, "disk")
+        if name == "swap_out_mib":
+            return _number(row.get("memory", {}).get("swap_out_bytes_per_second")) / 1048576
+        if name == "io_device_busy":
+            devices = row.get("disk", {}).get("devices", {})
+            return max((_number(item.get("busy_percent")) for item in devices.values()), default=0.0)
+        if name == "memory_used":
+            return _number(row.get("memory", {}).get("used_percent"))
+        return 0.0
+
+    candidates = [
+        ("memory_psi", "swap_out_mib", "memory PSI", "swap-out MiB/s", 0.5, 0.05),
+        ("memory_psi", "io_psi", "memory PSI", "I/O PSI", 0.5, 0.5),
+        ("memory_psi", "io_device_busy", "memory PSI", "device busy time", 0.5, 5.0),
+        ("cpu_busy", "run_queue", "CPU busy time", "run queue", 10.0, 1.0),
+        ("io_psi", "io_device_busy", "I/O PSI", "device busy time", 0.5, 5.0),
+        ("memory_used", "memory_psi", "RAM used", "memory PSI", 5.0, 0.5),
+    ]
+    output = []
+    for left, right, left_label, right_label, left_min, right_min in candidates:
+        xs = [metric(row, left) for row in rows]
+        ys = [metric(row, right) for row in rows]
+        if max(xs) - min(xs) < left_min or max(ys) - min(ys) < right_min:
+            continue
+        mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+        dx = sum((x - mx) ** 2 for x in xs)
+        dy = sum((y - my) ** 2 for y in ys)
+        if dx <= 0 or dy <= 0:
+            continue
+        corr = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / (dx * dy) ** 0.5
+        if abs(corr) >= 0.80:
+            output.append({"left_metric": left, "right_metric": right,
+                           "left_label": left_label, "right_label": right_label,
+                           "pearson_r": round(corr, 3), "samples": len(rows),
+                           "window_seconds": round(window, 1),
+                           "interpretation": "strong temporal co-movement in recorded samples; direction and causality are not established"})
+    return output
+
+
+def _scheduler_wait_finding(snapshot: dict[str, Any],
+                            previous: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not previous:
+        return None
+    elapsed = max(0.001, _number(snapshot.get("timestamp")) - _number(previous.get("timestamp")))
+    old = {(p.get("pid"), p.get("starttime_ticks")): p
+           for p in previous.get("processes", [])}
+    facts = []
+    for process in snapshot.get("processes", []):
+        prior = old.get((process.get("pid"), process.get("starttime_ticks")))
+        if not prior:
+            continue
+        wait_ns = max(0, _number(process.get("schedstat_wait_ns")) - _number(prior.get("schedstat_wait_ns")))
+        runtime_ns = max(0, _number(process.get("schedstat_runtime_ns")) - _number(prior.get("schedstat_runtime_ns")))
+        slices = max(0, _number(process.get("schedstat_timeslices")) - _number(prior.get("schedstat_timeslices")))
+        total = wait_ns + runtime_ns
+        wait_ratio = 100 * wait_ns / total if total else 0
+        avg_wait_us = wait_ns / slices / 1000 if slices else 0
+        if wait_ns >= 50_000_000 and (wait_ratio >= 5 or avg_wait_us >= 1000):
+            facts.append(f"PID {process.get('pid')} {process.get('name')}: run-queue wait {wait_ns / 1e6:.1f} ms over {elapsed:.1f}s; wait share {wait_ratio:.1f}%; mean per-slice wait {avg_wait_us:.1f} µs.")
+    if not facts:
+        return None
+    return _finding("scheduler-runqueue-wait", "medium", "Processes waited on the CPU run queue",
+        "Per-process schedstat counters increased materially between recorded samples. This directly measures run-queue waiting for visible processes, not time spent sleeping or blocked on I/O.",
+        facts,
+        ["The listed processes accumulated measurable scheduler run-queue wait within the observation interval."],
+        ["A CPU quota, runnable-thread burst, CPU affinity restriction, or competing workload may explain the waiting."],
+        "medium",
+        ["These process incarnations experienced scheduler queue delay during the sampled interval."])
+
+
+
 def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None,
                 history: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Return findings with explicit separation of measurements and inference."""
@@ -192,6 +282,17 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
                 [f"PID {p.get('pid')} {p.get('name')}: RSS grew by {growth / 1048576:.1f} MiB." for growth, p in latest_growth[:5]],
                 hypotheses=["Repeat the observation under comparable workload and inspect allocation profiles before classifying this as a leak."], confidence="medium"))
 
+    scheduler = _scheduler_wait_finding(snapshot, previous)
+    if scheduler:
+        findings.append(scheduler)
+    correlations = temporal_correlations(history)
+    if correlations:
+        findings.append(_finding("temporal-correlations", "info", "Resources moved together over time",
+            "Recorded metrics show strong co-movement. This helps prioritize investigation but does not identify which metric led or caused the other.",
+            [f"{item['left_label']} range and {item['right_label']} range varied across {item['samples']} samples over {item['window_seconds']:.0f}s." for item in correlations],
+            [f"{item['left_label']} and {item['right_label']} Pearson r={item['pearson_r']:+.3f}." for item in correlations],
+            ["Check timestamps, workload changes, service latency and independent traces before inferring a causal chain."],
+            "low"))
     severity_order = {"critical": 0, "high": 1, "medium": 2, "info": 3}
     findings.sort(key=lambda f: (severity_order.get(f["severity"], 9), f["code"]))
     return findings
