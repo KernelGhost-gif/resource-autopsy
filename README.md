@@ -1,0 +1,126 @@
+# Resource Autopsy
+
+**Find evidence for why a Linux machine is slow.** Resource Autopsy samples Linux kernel interfaces, correlates resource pressure, retains history and emits investigations that explicitly distinguish measured facts from correlations and hypotheses.
+
+> Status: early, usable implementation (`0.1.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
+
+## What it measures
+
+| Area | Measurements | Source |
+|---|---|---|
+| CPU | Aggregate and per-core busy time, process CPU rate, context-switch/fork rates, runnable and blocked queues, load average, CPU PSI | `/proc/stat`, `/proc/loadavg`, `/proc/[pid]/*`, `/proc/pressure/cpu` |
+| Memory | RAM and swap, per-process RSS/virtual size, page-fault and swap activity, reclaim counters, OOM counter deltas, memory PSI | `/proc/meminfo`, `/proc/vmstat`, `/proc/[pid]/status`, `/proc/pressure/memory` |
+| Cgroups | v2 memory current/maximum/peak/events, CPU quota and throttling counters, I/O stats | `/proc/self/cgroup`, `/sys/fs/cgroup` |
+| Storage | Block-device read/write throughput, operation rate, busy time, mean read/write completion latency, filesystem capacity, I/O PSI | `/proc/diskstats`, `/proc/mounts`, `statvfs`, `/proc/pressure/io` |
+| Network | Per-interface byte rates, packet errors/drops, TCP states and retransmission counters; optional process socket-owner mapping | `/proc/net/dev`, `/proc/net/snmp`, `/proc/net/netstat`, `/proc/net/tcp*`, `/proc/PID/fd` |
+
+The default backend is Python standard library plus procfs/sysfs. It does not need `psutil`, a daemon, eBPF, or permanent root. Collection is read-only. Process visibility, I/O counters, cgroup views and PSI depend on kernel configuration, namespaces and permissions.
+
+## Install
+
+Python 3.10 or newer on Linux is required.
+
+```bash
+python -m pip install .
+autopsy doctor
+autopsy snapshot
+autopsy investigate
+```
+
+For a source checkout without installation:
+
+```bash
+python -m resource_autopsy doctor
+```
+
+## Common workflows
+
+```bash
+# One sample and machine-readable snapshot
+autopsy snapshot --json > snapshot.json
+
+# Optional process-to-socket ownership mapping (not per-process byte accounting)
+autopsy snapshot --network-attribution --json > sockets.json
+
+# Explain the latest observation (takes a fresh sample if history is empty)
+autopsy investigate
+
+# Keep a rolling history and watch findings; Ctrl-C stops cleanly
+autopsy monitor --interval 5 --retention-days 14
+
+# Bounded monitoring session for a reproducible window
+autopsy monitor --interval 5 --duration 300
+
+# Inspect top processes by CPU, memory, or I/O
+autopsy processes --sort cpu --limit 25
+autopsy processes --sort memory
+autopsy processes --sort io
+
+# Inspect pressure stall information
+autopsy pressure
+
+# Measure collector overhead (CPU duty, peak RSS and serialized storage)
+autopsy benchmark --samples 5
+
+# Compare observations from the last two hours
+autopsy compare --since 2h
+
+# Build a median baseline from the latest day's observations
+autopsy baseline --window 1d --count 1000
+
+# Generate a self-contained HTML report with historical SVG graphs
+autopsy report --format html --output report.html
+
+# Export/import recorded snapshots as JSON Lines
+autopsy export history.jsonl --since 7d
+autopsy import history.jsonl
+
+# Use a dedicated database (place global --db before the command)
+autopsy --db ./incident.sqlite3 monitor --interval 1 --duration 60
+```
+
+The default database is `${XDG_STATE_HOME:-~/.local/state}/resource-autopsy/history.sqlite3`. Retention defaults to 14 days and monitor defaults to 100,000 records maximum. Use a separate database for incident captures. JSONL import validates the schema version and applies file/line size bounds; only import files you trust.
+
+## How investigations work
+
+The collector reads counters twice over a short configurable sampling window. Rates are computed from counter deltas, not guessed from cumulative counters. `monitor` persists compressed timestamped samples in SQLite. `compare` describes changes between recorded points; `baseline` stores median values to reduce sensitivity to outliers.
+
+The rule engine looks for patterns such as high CPU utilization together with a queued run queue or CPU PSI, memory PSI stalls, simultaneous swap traffic and memory pressure, OOM counter increments, I/O PSI/device busy time, filesystem capacity pressure, high context-switch activity with runnable work, cgroup CPU throttling, cgroup memory limits and growing process RSS across repeated samples.
+
+Each finding includes:
+
+- **Measured facts:** values read directly from kernel interfaces or calculated from counter deltas.
+- **Statistical correlations:** co-occurring observations that make a bottleneck plausible.
+- **Inferred causes:** qualified, evidence-based explanations ranked as likely; these are inferences, not proof of causality.
+- **Unverified hypotheses:** plausible next checks requiring independent verification.
+
+Thresholds are transparent heuristics. A full filesystem does not prove current I/O latency. High memory occupancy does not prove memory pressure. A process consuming CPU is a candidate for profiling, not automatically the root cause. A baseline comparison is not a controlled benchmark; compare similar workload, host and time windows.
+
+## Privileges and limitations
+
+- Ordinary users can collect host-level procfs counters on standard Linux configurations. No permanent root privileges are requested.
+- `/proc` mounted with `hidepid`, container PID namespaces, restricted `/proc/[pid]/io`, cgroup namespaces and LSM policy can reduce visibility.
+- PSI is available on supported kernels/configurations; absent files are reported as unsupported rather than replaced with fabricated values.
+- Cgroup v2 is read when exposed for the collector's current cgroup. Cgroup v1 controller-specific paths are not yet decoded.
+- Network interface throughput and TCP retransmission counters are system-wide. Optional `--network-attribution` maps visible socket inodes to selected PIDs through `/proc/PID/fd`; it reports TCP/UDP socket ownership counts, not per-process network byte throughput. Per-process byte attribution is not implemented.
+- OOM evidence is based on vmstat/cgroup event counter deltas. It does not identify the victim PID or replace kernel/service logs.
+- Process records are bounded to a configurable maximum (default 200, hard maximum 10,000). Processes can start or exit during sampling; PID plus start-time identity avoids attributing counters across PID reuse.
+- Device utilization and average completion latency are derived from `/proc/diskstats` deltas where the kernel provides those fields. Device-mapper, RAID, virtual disks and network filesystems can make attribution ambiguous.
+- An eBPF collector backend, tracepoint probes, scheduler latency histograms, lock profiling and precise per-process network accounting are not currently implemented. The `doctor` command reports eBPF as optional/not enabled.
+- The sampler itself consumes CPU and memory. Keep collection intervals sensible on overloaded hosts; use 2–5 seconds for routine monitoring and short intervals only during focused diagnosis. `sample.collection_seconds` exposes the time spent in a sample. `autopsy benchmark` measures in-process CPU duty, peak RSS and serialized snapshot size; it is a practical estimate, not an isolated hardware benchmark.
+- SQLite retention bounds the number and age of logical records. The SQLite file may retain unused pages after pruning; use `sqlite3 history.sqlite3 'VACUUM;'` during maintenance if filesystem space must be reclaimed. Do not run VACUUM during a live incident capture.
+
+## Validation and development
+
+```bash
+python -m unittest discover -s tests -v
+python -m compileall -q resource_autopsy tests
+python -m resource_autopsy doctor
+python -m resource_autopsy snapshot --json
+```
+
+CI runs the test suite on Python 3.10–3.13, compiles the package and verifies installation/CLI entry point. Tests use synthetic procfs fixtures for parsing, missing/disappearing processes, high process counts, timestamp handling, pressure rules, OOM deltas, baselines and history import/export. The live smoke test should be run on the target Linux distribution because kernel interfaces differ.
+
+## License
+
+GPL-3.0. See [`LICENSE`](LICENSE).
