@@ -2,7 +2,7 @@
 
 **Find evidence for why a Linux machine is slow.** Resource Autopsy samples Linux kernel interfaces, correlates resource pressure, retains history and emits investigations that explicitly distinguish measured facts from correlations and hypotheses.
 
-> Status: early, usable implementation (`0.2.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
+> Status: early, usable implementation (`0.3.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
 
 ## What it measures
 
@@ -96,17 +96,48 @@ Each finding includes:
 
 Thresholds are transparent heuristics. A full filesystem does not prove current I/O latency. High memory occupancy does not prove memory pressure. A process consuming CPU is a candidate for profiling, not automatically the root cause. A baseline comparison is not a controlled benchmark; compare similar workload, host and time windows.
 
+
+## Optional eBPF tracing
+
+The normal snapshot and monitor commands remain procfs/sysfs-only. For short, targeted investigations, `autopsy trace` loads the optional BCC backend and attaches only the kernel probes available on the running kernel:
+
+| Trace profile | Measurements | Probe family |
+|---|---|---|
+| `scheduler` | Wakeup-to-run delay by process, count, mean, max and logarithmic p50/p95/p99 upper bounds | `try_to_wake_up`, `finish_task_switch` |
+| `network` | Successful TCP send/receive bytes and call counts by process | `tcp_sendmsg`, `tcp_recvmsg` entry/return probes |
+| `block` | Block request start-to-completion latency histogram | `blk_mq_start_request`, `blk_mq_end_request` |
+| `locks` | Slow-path wait histograms for mutex and rwsem read/write paths | `__mutex_lock`, `rwsem_down_*_slowpath` |
+
+Install the distribution's BCC Python bindings and matching kernel build headers (package names vary; commonly `python3-bpfcc` and `linux-headers-$(uname -r)`). Then run a bounded capture:
+
+```bash
+sudo autopsy trace --duration 15 --profile all
+autopsy trace --duration 10 --profile scheduler,network --json
+```
+
+The trace duration is limited to 300 seconds. It is an explicit, foreground operation; it is not started by normal monitoring and does not require a permanently privileged daemon. Kernel versions commonly require root or delegated `CAP_BPF`/`CAP_PERFMON` (older kernels may require `CAP_SYS_ADMIN`). The `doctor` command reports whether the BCC module and kernel symbols are visible, but only an actual attach can verify the active capability set and kernel headers. The BCC bindings must be importable from the same Python interpreter that runs `autopsy` (a system BCC module may not be visible inside an isolated virtual environment).
+
+Tracing qualifications:
+
+- A probe is attached only if its kernel symbol exists and BCC accepts the attach. Partial profiles are reported with the attached and failed probes.
+- Scheduler delay is measured from a task wakeup to its next observed switch-in. It does not measure time spent sleeping, blocked on I/O or voluntarily yielding.
+- TCP byte counts use positive return values from `tcp_sendmsg`/`tcp_recvmsg`, grouped by process TGID. This is useful syscall-level attribution, not wire-byte accounting: UDP, retransmissions, headers, kernel-only traffic and work performed by another process are excluded.
+- Block latency is a global histogram from `blk_mq_start_request` to `blk_mq_end_request`; the current trace backend does not attribute these requests to a process or device.
+- Lock measurements cover the available mutex/rwsem slow paths. They do not include uncontended fast paths, all spinlocks, or every kernel lock implementation.
+- BPF maps are bounded and the command stops after its requested interval. Tracing can still add overhead and should be used for focused windows rather than left running continuously.
+- eBPF compilation and attach depend on the running kernel, architecture, BCC build, symbols, headers, security policy and capabilities. CI validates plan resolution and aggregation logic, but does not load privileged probes on its hosted runners.
+
 ## Privileges and limitations
 
 - Ordinary users can collect host-level procfs counters on standard Linux configurations. No permanent root privileges are requested.
 - `/proc` mounted with `hidepid`, container PID namespaces, restricted `/proc/[pid]/io`, cgroup namespaces and LSM policy can reduce visibility.
 - PSI is available on supported kernels/configurations; absent files are reported as unsupported rather than replaced with fabricated values.
 - Cgroup v2 is read when exposed for the collector's current cgroup. Cgroup v1 memory, CPU/cpuacct and blkio controllers are decoded when their mounts and controller files are visible. Hybrid/misconfigured hierarchies or nonstandard mount layouts may expose only part of the data.
-- Network interface throughput and TCP retransmission counters are system-wide. Optional `--network-attribution` maps visible socket inodes to selected PIDs through `/proc/PID/fd`; it reports TCP/UDP socket ownership counts, not per-process network byte throughput. Per-process byte attribution is not implemented.
-- OOM evidence is based on vmstat/cgroup event counter deltas. It does not identify the victim PID or replace kernel/service logs.
+- Network interface throughput and TCP retransmission counters in the default procfs snapshots are system-wide. Optional `--network-attribution` maps visible socket inodes to selected PIDs through `/proc/PID/fd`; it reports socket ownership counts, not byte throughput. The optional `autopsy trace --profile network` BCC backend adds successful TCP send/receive syscall byte counts by process TGID, with the accounting limitations documented above.
+- OOM evidence is based on vmstat/cgroup event counter deltas. Cgroup v1 `memory.failcnt` is reported as a memory-limit event, not as an OOM kill. Counters do not identify the victim PID or replace kernel/service logs.
 - Process records retained in snapshots are bounded by `--process-limit` (default 200, hard maximum 10,000); the lightweight procfs PID scan itself is capped at 20,000 by default. Processes can start or exit during sampling; PID plus start-time identity avoids attributing counters across PID reuse. Per-process scheduler wait is available only for processes retained in consecutive samples and kernels exposing `/proc/PID/schedstat`.
 - Device utilization and average completion latency are derived from `/proc/diskstats` deltas where the kernel provides those fields. Device-mapper, RAID, virtual disks and network filesystems can make attribution ambiguous.
-- An eBPF collector backend, tracepoint probes, scheduler latency histograms, lock profiling and precise per-process network accounting are not currently implemented. The `doctor` command reports eBPF as optional/not enabled.
+- The optional BCC/eBPF trace backend provides bounded scheduler wake-to-run, TCP syscall-byte, block-request and mutex/rwsem slow-path measurements. The default procfs collector remains usable without BCC or elevated privileges. The trace backend does not yet provide UDP accounting, per-device/per-process block attribution, spinlock profiling or comprehensive tracepoint coverage.
 - The sampler itself consumes CPU and memory. Keep collection intervals sensible on overloaded hosts; use 2–5 seconds for routine monitoring and short intervals only during focused diagnosis. `sample.collection_seconds` exposes the time spent in a sample. `autopsy benchmark` measures in-process CPU duty, peak RSS and serialized snapshot size; it is a practical estimate, not an isolated hardware benchmark.
 - SQLite retention bounds the number and age of logical records. The SQLite file may retain unused pages after pruning; use `sqlite3 history.sqlite3 'VACUUM;'` during maintenance if filesystem space must be reclaimed. Do not run VACUUM during a live incident capture.
 
@@ -119,7 +150,7 @@ python -m resource_autopsy doctor
 python -m resource_autopsy snapshot --json
 ```
 
-CI runs the test suite on Python 3.10–3.13, compiles the package and verifies installation/CLI entry point. Tests use synthetic procfs fixtures for parsing, missing/disappearing processes, high process counts, timestamp handling, pressure rules, OOM deltas, baselines and history import/export. The live smoke test should be run on the target Linux distribution because kernel interfaces differ.
+CI runs the test suite on Python 3.10–3.13, compiles the package and verifies installation/CLI entry point. Tests use synthetic procfs fixtures for parsing, missing/disappearing processes, high process counts, cgroup v1/v2 data, timestamp handling, pressure rules, OOM and memory-limit deltas, baselines, history import/export, optional probe planning and trace aggregation helpers. The live smoke test should be run on the target Linux distribution because kernel interfaces differ.
 
 ## License
 

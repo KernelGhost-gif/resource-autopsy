@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import importlib.util
 import os
 import sys
 import time
@@ -46,14 +47,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         path = proc / "pressure" / resource
         exists = path.is_file()
         checks.append({"name": f"PSI {resource}", "status": "ok" if exists else "unsupported", "path": str(path)})
-    checks.append({"name": "cgroup v2", "status": "ok" if (Path("/sys/fs/cgroup/cgroup.controllers")).exists() else "not detected", "path": "/sys/fs/cgroup"})
-    checks.append({"name": "eBPF", "status": "optional / not enabled", "path": "/sys/fs/bpf"})
+    cgroup_v2 = (Path("/sys/fs/cgroup/cgroup.controllers")).exists()
+    try:
+        cgroup_v1 = " - cgroup " in (Path("/proc/self/mountinfo")).read_text(errors="replace")
+    except OSError:
+        cgroup_v1 = False
+    checks.append({"name": "cgroup", "status": ("v2 available" if cgroup_v2 else ("v1 available" if cgroup_v1 else "not detected")), "path": "/sys/fs/cgroup and /proc/self/mountinfo"})
+    bcc_installed = importlib.util.find_spec("bcc") is not None
+    kallsyms_readable = os.access("/proc/kallsyms", os.R_OK)
+    checks.append({"name": "BCC Python bindings", "status": "available" if bcc_installed else "optional / not installed", "path": "python module: bcc"})
+    checks.append({"name": "eBPF kernel symbols", "status": "readable" if kallsyms_readable else "restricted / unavailable", "path": "/proc/kallsyms"})
+    checks.append({"name": "eBPF privilege", "status": ("root or delegated capabilities" if hasattr(os, "geteuid") and os.geteuid() == 0 else "capability-dependent"), "path": "CAP_BPF/CAP_PERFMON or CAP_SYS_ADMIN depending on kernel"})
     checks.append({"name": "history database", "status": "ok", "path": str(store.path)})
     checks.append({"name": "effective privileges", "status": ("root (not required)" if hasattr(os, "getuid") and os.getuid() == 0 else "non-root"), "path": f"uid={os.getuid() if hasattr(os, 'getuid') else 'unknown'}"})
     status = "ok" if all(c["status"] not in ("unavailable",) for c in checks) else "degraded"
     output = {"status": status, "version": __version__, "checks": checks,
               "limitations": ["Process visibility and process I/O depend on procfs permissions and hidepid settings.",
-                              "Optional procfs socket-owner mapping is available; per-process network byte counters and an eBPF collector are not implemented.",
+                              "Precise per-process TCP byte tracing and scheduler/block/lock probes require the optional BCC backend and suitable kernel capabilities. Procfs socket-owner mapping remains available without BCC.",
                               "PSI and cgroup metrics depend on kernel configuration and mount namespaces."]}
     print(_json(output) if args.json else "\n".join([f"Resource Autopsy doctor: {status.upper()}"] + [f"  [{c['status']}] {c['name']} — {c['path']}" for c in checks] + ["\nLimitations:"] + [f"  - {x}" for x in output["limitations"]]))
     return 0 if status == "ok" else 1
@@ -117,6 +127,54 @@ def cmd_investigate(args: argparse.Namespace) -> int:
     else:
         print(text_report(sample, findings, regressions))
     return 0
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    from .tracing import run_trace, TraceUnavailable
+    try:
+        result = run_trace(args.duration, args.profile)
+    except TraceUnavailable as exc:
+        print(f"autopsy trace: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"autopsy trace failed: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(_json(result))
+    else:
+        print(f"RESOURCE AUTOPSY eBPF TRACE — {result['duration_seconds']:.1f}s")
+        print("Attached probes:")
+        for probe in result["probes_attached"]:
+            print(f"  {probe['feature']}: {probe['entry']} -> {probe['return']}")
+        if result["probes_unavailable_or_failed"]:
+            print("Unavailable probes:")
+            for item in result["probes_unavailable_or_failed"]:
+                print(f"  {item}")
+        scheduler = result["scheduler"]["by_process"]
+        if scheduler:
+            print("\nScheduler run-queue wait (per process):")
+            for row in scheduler[:15]:
+                print(f"  PID {row['pid']:>7} {row['comm'][:24]:<24} count={row['count']:>7} mean={row['mean_us']:>9.2f}us p95<={row['p95_upper_bound_us']}us")
+        network = result["network"]["per_process_tcp_bytes"]
+        if network:
+            from .reports import format_bytes
+            print("\nTCP bytes by process (successful send/receive calls):")
+            for row in network[:15]:
+                print(f"  PID {row['pid']:>7} {row['comm'][:24]:<24} TX {format_bytes(row['tx_bytes']):>10} RX {format_bytes(row['rx_bytes']):>10}")
+            print("  " + result["network"]["accounting_note"])
+        if result.get("collection_errors"):
+            print("Collection warnings:")
+            for error in result["collection_errors"]:
+                print(f"  {error}")
+        block = result["block"].get("request_latency")
+        if block and block.get("count"):
+            print(f"\nBlock request latency: count={block['count']} mean={block['mean_us']:.2f}us p95<={block['p95_upper_bound_us']}us max={block['max_us']:.2f}us")
+        print("\nLock contention wait:")
+        for kind, row in result["locks"].items():
+            if row and row.get("count"):
+                print(f"  {kind}: count={row['count']} mean={row['mean_us']:.2f}us p95<={row['p95_upper_bound_us']}us")
+    return 0
+
 
 def cmd_processes(args: argparse.Namespace) -> int:
     store = _store(args)
@@ -245,6 +303,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--process-limit", type=int, default=200); p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_benchmark)
 
+    p = sub.add_parser("trace", help="Run optional BCC/eBPF scheduler, TCP, block and lock probes")
+    p.add_argument("--duration", type=float, default=10.0, help="Trace window in seconds (1–300)")
+    p.add_argument("--profile", default="all", help="all or comma-separated scheduler,network,block,locks")
+    p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_trace)
+
     p = sub.add_parser("investigate", help="Explain current bottleneck indicators")
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
     p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_investigate)
@@ -326,6 +389,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if getattr(args, "sample_interval", .15) < 0 or getattr(args, "process_limit", 1) < 1 or getattr(args, "samples", 1) < 1:
             parser.error("sample interval must be non-negative and process limit must be positive")
+        if getattr(args, "command", "") == "trace" and (args.duration <= 0 or args.duration > 300):
+            parser.error("trace duration must be between 0 and 300 seconds")
         return int(args.func(args))
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"autopsy: {exc}", file=sys.stderr)

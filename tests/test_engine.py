@@ -105,6 +105,20 @@ class InvestigationTests(unittest.TestCase):
         current["processes"][0]["starttime_ticks"] = 100
         self.assertNotIn("scheduler-runqueue-wait", [x["code"] for x in investigate(current, previous)])
 
+    def test_cgroup_v1_failcnt_is_not_mislabeled_as_oom_kill(self):
+        previous = sample(ts=200)
+        previous["cgroups"] = {"version": 1, "memory_current": 900, "memory_max": 1000,
+                               "memory_events": {"failcnt": 2}}
+        current = sample(ts=205)
+        current["cgroups"] = {"version": 1, "memory_current": 990, "memory_max": 1000,
+                              "memory_events": {"failcnt": 5}}
+        findings = investigate(current, previous)
+        codes = {finding["code"] for finding in findings}
+        self.assertIn("cgroup-memory-limit-events", codes)
+        self.assertNotIn("oom-events", codes)
+        finding = next(x for x in findings if x["code"] == "cgroup-memory-limit-events")
+        self.assertIn("not proof", finding["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

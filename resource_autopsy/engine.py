@@ -171,14 +171,32 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
             ["Active paging is likely contributing to the observed memory stalls."]))
     vm = mem.get("vm_events_delta", {})
     oom = _number(vm.get("oom_kill"))
-    cgroup_oom_now = _number(cgroup.get("memory_events", {}).get("oom_kill"))
-    cgroup_oom_before = _number((previous or {}).get("cgroups", {}).get("memory_events", {}).get("oom_kill"))
+    current_memory_events = cgroup.get("memory_events", {})
+    previous_memory_events = (previous or {}).get("cgroups", {}).get("memory_events", {})
+    cgroup_oom_now = _number(current_memory_events.get("oom_kill"))
+    cgroup_oom_before = _number(previous_memory_events.get("oom_kill"))
     cgroup_oom = max(0, cgroup_oom_now - cgroup_oom_before) if previous else 0
+    cgroup_failcnt_now = _number(current_memory_events.get("failcnt"))
+    cgroup_failcnt_before = _number(previous_memory_events.get("failcnt"))
+    cgroup_failcnt = max(0, cgroup_failcnt_now - cgroup_failcnt_before) if previous else 0
     if oom > 0 or cgroup_oom > 0:
+        facts = []
+        if oom > 0:
+            facts.append(f"Global vmstat oom_kill delta: {oom:g}.")
+        if cgroup_oom > 0:
+            facts.append(f"Cgroup memory.events oom_kill delta: {cgroup_oom:g}.")
         findings.append(_finding("oom-events", "critical", "Out-of-memory kills detected",
-            "The kernel or observed cgroup OOM event counter increased during the sample.",
-            [f"Global vmstat oom_kill delta: {oom:g}.", f"Cgroup memory.events oom_kill: {cgroup_oom:g}."] ,
+            "The kernel or observed cgroup OOM-kill counter increased during the sample.",
+            facts,
             hypotheses=["Identify the affected process from service logs/audit records; these counters do not identify the victim PID."], confidence="high"))
+    if cgroup_failcnt > 0:
+        findings.append(_finding("cgroup-memory-limit-events", "medium", "Cgroup memory limit events increased",
+            "The cgroup v1 memory.failcnt counter increased. This records memory-limit charge failures/retries; it is not proof that the OOM killer terminated a process.",
+            [f"Cgroup v1 memory.failcnt delta: {cgroup_failcnt:g}.",
+             f"Cgroup memory current: {_number(cgroup.get('memory_current')):.0f} bytes.",
+             f"Cgroup memory limit: {cgroup.get('memory_max', 'not exposed')}."],
+            hypotheses=["Check memory.stat, application allocation failures and kernel/service logs to determine whether the limit event caused user-visible failures."],
+            confidence="medium"))
 
     io_psi = _psi(snapshot, "disk")
     io_full = _psi(snapshot, "disk", "full")

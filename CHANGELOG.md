@@ -1,13 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+- Add optional BCC/eBPF tracing for scheduler wake-to-run delay, TCP successful send/receive bytes by process, block request latency and mutex/rwsem slow-path waits.
+- Add kernel-symbol probe planning, partial-attach reporting, bounded trace durations and BCC diagnostics without adding BCC to base dependencies.
+- Detect and report cgroup v1 memory.failcnt increments separately from OOM-kill events.
+- Expand tests for probe selection/rollback, histogram percentiles, missing BCC and cgroup v1 memory-limit events.
+
 ## 0.2.0
 
 - Decode cgroup v1 memory, CPU/cpuacct and blkio controller files where mounted.
 - Collect selected-process scheduler runtime, run-queue wait and timeslice counters from procfs schedstat.
-- Report scheduler run-queue wait deltas across consecutive samples, keyed by PID and process start time.
-- Add conservative, minimum-window temporal Pearson correlation analysis for selected resource signals. Results are labeled as co-movement, never causal proof.
-- Bound standalone detailed process scans independently from result limits.
-- Harden HTML reports against unsafe imported metric and baseline strings and non-finite historical graph values.
+- Report scheduler run-queue wait deltas across recorded samples.
+- Add minimum-window temporal Pearson correlation analysis, explicitly non-causal.
+- Bound detailed process scans and harden HTML reports against unsafe imported metric values.
 
 ## 0.1.0
 
