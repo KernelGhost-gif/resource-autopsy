@@ -3,7 +3,7 @@
 ## 0.3.0
 
 - Add optional BCC/eBPF tracing for scheduler wake-to-run delay, TCP successful send/receive bytes by process, block request latency and mutex/rwsem slow-path waits.
-- Add kernel-symbol probe planning, partial-attach reporting, bounded trace durations and BCC diagnostics without adding BCC to base dependencies.
+- Add kernel-symbol probe planning, missing-symbol/partial-attach reporting, bounded trace durations and BCC diagnostics without adding BCC to base dependencies.
 - Detect and report cgroup v1 memory.failcnt increments separately from OOM-kill events.
 - Expand tests for probe selection/rollback, histogram percentiles, missing BCC and cgroup v1 memory-limit events.
 

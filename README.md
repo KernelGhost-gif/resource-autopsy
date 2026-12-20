@@ -119,7 +119,7 @@ The trace duration is limited to 300 seconds. It is an explicit, foreground oper
 
 Tracing qualifications:
 
-- A probe is attached only if its kernel symbol exists and BCC accepts the attach. Partial profiles are reported with the attached and failed probes.
+- A probe is attached only if its kernel symbol exists and BCC accepts the attach. Reports list attached probes, missing symbols and attach failures for partial profiles.
 - Scheduler delay is measured from a task wakeup to its next observed switch-in. It does not measure time spent sleeping, blocked on I/O or voluntarily yielding.
 - TCP byte counts use positive return values from `tcp_sendmsg`/`tcp_recvmsg`, grouped by process TGID. This is useful syscall-level attribution, not wire-byte accounting: UDP, retransmissions, headers, kernel-only traffic and work performed by another process are excluded.
 - Block latency is a global histogram from `blk_mq_start_request` to `blk_mq_end_request`; the current trace backend does not attribute these requests to a process or device.

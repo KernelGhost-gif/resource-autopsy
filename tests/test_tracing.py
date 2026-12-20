@@ -3,8 +3,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import resource_autopsy.tracing as tracing_module
 from resource_autopsy.tracing import (
-    TraceUnavailable, _attach, _histogram, build_probe_plan, read_kprobe_symbols, run_trace
+    TraceUnavailable, _attach, _histogram, build_probe_plan, missing_probe_symbols, read_kprobe_symbols, run_trace
 )
 
 
@@ -61,9 +62,15 @@ class TracingTests(unittest.TestCase):
         self.assertEqual(features, {"scheduler", "network_tx", "network_rx", "block", "mutex", "rwsem_read"})
         scheduler = next(item for item in plan if item["feature"] == "scheduler")
         self.assertEqual(scheduler["return"], "finish_task_switch.isra.0")
+    def test_missing_probe_symbols_are_reported_per_feature(self):
+        missing = missing_probe_symbols({"tcp_sendmsg"}, "network,scheduler")
+        by_feature = {item["feature"]: item["symbols"] for item in missing}
+        self.assertEqual(by_feature["network_rx"], ["tcp_recvmsg"])
+        self.assertIn("try_to_wake_up", by_feature["scheduler"])
+        self.assertIn("finish_task_switch", by_feature["scheduler"])
 
     def test_probe_plan_requires_both_entry_and_return(self):
-        plan = build_probe_plan({"tcp_sendmsg"}, "network")
+        plan = build_probe_plan({"try_to_wake_up"}, "scheduler")
         self.assertEqual(plan, [])
 
     def test_probe_plan_accepts_selected_modules_and_rejects_unknown(self):
@@ -89,11 +96,11 @@ class TracingTests(unittest.TestCase):
         self.assertEqual(result["p50_upper_bound_us"], 4096)
         self.assertEqual(result["p95_upper_bound_us"], 8192)
 
-    @patch("resource_autopsy.tracing.platform.system", return_value="Linux")
-    @patch("resource_autopsy.tracing.importlib.import_module", side_effect=ImportError("not installed"))
-    def test_trace_reports_missing_bcc_without_affecting_base_package(self, _module, _system):
-        with self.assertRaisesRegex(TraceUnavailable, "BCC Python bindings are missing"):
-            run_trace(1, "scheduler")
+    def test_trace_reports_missing_bcc_without_affecting_base_package(self):
+        with patch.object(tracing_module.platform, "system", return_value="Linux"):
+            with patch.object(tracing_module.importlib, "import_module", side_effect=ImportError("not installed")):
+                with self.assertRaisesRegex(TraceUnavailable, "BCC Python bindings are missing"):
+                    run_trace(1, "scheduler")
 
     def test_trace_window_is_bounded(self):
         with self.assertRaisesRegex(ValueError, "between 0 and 300"):

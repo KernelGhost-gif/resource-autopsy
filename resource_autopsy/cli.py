@@ -146,6 +146,10 @@ def cmd_trace(args: argparse.Namespace) -> int:
         print("Attached probes:")
         for probe in result["probes_attached"]:
             print(f"  {probe['feature']}: {probe['entry']} -> {probe['return']}")
+        if result.get("probes_missing_symbols"):
+            print("Missing kernel symbols:")
+            for item in result["probes_missing_symbols"]:
+                print(f"  {item['feature']}: {', '.join(item['symbols'])}")
         if result["probes_unavailable_or_failed"]:
             print("Unavailable probes:")
             for item in result["probes_unavailable_or_failed"]:

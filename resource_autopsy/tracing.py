@@ -252,6 +252,35 @@ def build_probe_plan(symbols: set[str], profile: str = "all") -> list[dict[str, 
     return plan
 
 
+
+def missing_probe_symbols(symbols: set[str], profile: str = "all") -> list[dict[str, Any]]:
+    """List requested probe pairs that cannot be resolved on this kernel."""
+    valid = {"scheduler", "network", "block", "locks"}
+    selected = valid if profile.strip().lower() == "all" else {
+        part.strip().lower() for part in profile.split(",") if part.strip()
+    }
+    unknown = selected - valid
+    if unknown:
+        raise ValueError(f"Unknown trace profile(s): {', '.join(sorted(unknown))}")
+    specs = [
+        ("scheduler", "scheduler", "try_to_wake_up", "finish_task_switch"),
+        ("network_tx", "network", "tcp_sendmsg", "tcp_sendmsg"),
+        ("network_rx", "network", "tcp_recvmsg", "tcp_recvmsg"),
+        ("block", "block", "blk_mq_start_request", "blk_mq_end_request"),
+        ("mutex", "locks", "__mutex_lock", "__mutex_lock"),
+        ("rwsem_read", "locks", "rwsem_down_read_slowpath", "rwsem_down_read_slowpath"),
+        ("rwsem_write", "locks", "rwsem_down_write_slowpath", "rwsem_down_write_slowpath"),
+    ]
+    missing = []
+    for name, owner, entry, ret in specs:
+        if owner not in selected:
+            continue
+        absent = [symbol for symbol in (entry, ret) if _resolve_symbol(symbols, symbol) is None]
+        if absent:
+            missing.append({"feature": name, "symbols": sorted(set(absent))})
+    return missing
+
+
 def _read_comm(pid: int) -> str:
     try:
         return Path("/proc", str(pid), "comm").read_text(errors="replace").strip()[:64]
@@ -329,8 +358,9 @@ def run_trace(duration: float = 10.0, profile: str = "all") -> dict[str, Any]:
     if not symbols:
         raise TraceUnavailable("Kernel probe symbols are unavailable in /proc/kallsyms")
     plan = build_probe_plan(symbols, profile)
+    missing_symbols = missing_probe_symbols(symbols, profile)
     if not plan:
-        raise TraceUnavailable("No requested eBPF probes are available in this kernel; check kernel configuration and symbols")
+        raise TraceUnavailable("No requested eBPF probes are available in this kernel; missing symbols: " + str(missing_symbols[:8]))
 
     try:
         bpf = BPF(text=BPF_TEXT)
@@ -367,6 +397,7 @@ def run_trace(duration: float = 10.0, profile: str = "all") -> dict[str, Any]:
         ],
         "collection_errors": [],
         "probes_attached": attached,
+        "probes_missing_symbols": missing_symbols,
         "probes_unavailable_or_failed": errors,
         "requirements": {"bcc_python": True, "kernel_symbols": True,
                          "effective_privileges": "CAP_BPF/CAP_PERFMON where supported, otherwise commonly root/CAP_SYS_ADMIN"},
