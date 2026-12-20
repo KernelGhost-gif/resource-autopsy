@@ -56,6 +56,12 @@ autopsy processes --sort cpu --limit 25
 autopsy processes --sort memory
 autopsy processes --sort io
 
+# Inspect per-process file-descriptor utilization (opt-in census)
+autopsy snapshot --fd-attribution --json > descriptors.json
+autopsy monitor --interval 5 --fd-attribution
+autopsy processes --sort fd --limit 30
+autopsy investigate --fd-attribution
+
 # Inspect pressure stall information
 autopsy pressure
 
@@ -114,6 +120,12 @@ Each finding includes:
 
 Thresholds are transparent heuristics. A full filesystem does not prove current I/O latency. High memory occupancy does not prove memory pressure. A process consuming CPU is a candidate for profiling, not automatically the root cause. A baseline comparison is not a controlled benchmark; compare similar workload, host and time windows.
 
+
+## Per-process file-descriptor census
+
+Use --fd-attribution on snapshot, monitor or investigate to collect a bounded descriptor census for the selected process records. The processes --sort fd command automatically takes a fresh census when the latest stored snapshot does not contain one. The collector reports descriptor counts by broad type (socket, pipe, anonymous inode, pidfd, memfd, device, path or unknown), aggregate access modes, the process soft/hard RLIMIT_NOFILE, observed utilization and the number of deleted-but-still-open files. It does not retain descriptor numbers, link targets, file paths, inode numbers or socket inodes.
+
+The default ceiling is 128 descriptors per process and 8,192 inspected descriptors per snapshot; both limits are hard bounded in the implementation. A truncated count is explicitly marked as a lower bound. Visibility and counts depend on procfs permissions and processes can open/close descriptors during the scan. Deleted-open-file counts are informational and do not establish a leak. The feature is opt-in because reading /proc/PID/fd and fdinfo adds system-call overhead; benchmark representative hosts before enabling it in tight monitoring loops.
 
 ## Optional eBPF tracing
 

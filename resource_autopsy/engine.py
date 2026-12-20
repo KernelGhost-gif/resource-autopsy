@@ -542,6 +542,51 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
                 "These processes accounted for the highest measured per-process CPU rates in this sample.", facts,
                 hypotheses=["A high consumer is a candidate to profile, not proof that it is the root cause."], confidence="high"))
 
+    # Per-process descriptor limits are meaningful only when the opt-in census ran.
+    fd_risks = []
+    deleted_open = []
+    if snapshot.get("process_fd_scan", {}).get("enabled"):
+        for process in snapshot.get("processes", []):
+            fd_count = _number(process.get("fd_count"))
+            soft_limit = _number(process.get("fd_limit_soft"), -1)
+            utilization = _number(process.get("fd_utilization_percent"), -1)
+            if soft_limit > 0 and fd_count >= 32 and utilization >= 85:
+                fd_risks.append((utilization, process))
+            deleted_count = _number(process.get("deleted_open_files"))
+            if deleted_count >= 4:
+                deleted_open.append((deleted_count, process))
+    if fd_risks:
+        fd_risks.sort(key=lambda item: item[0], reverse=True)
+        peak = fd_risks[0][0]
+        severity = "high" if peak >= 95 else "medium"
+        facts = []
+        for _, process in fd_risks[:5]:
+            qualifier = "at least " if process.get("fd_count_is_lower_bound") else ""
+            facts.append(
+                f"PID {process.get('pid')} {process.get('name')}: {qualifier}"
+                f"{int(process.get('fd_count', 0))} descriptors against a soft limit of "
+                f"{int(process.get('fd_limit_soft'))} "
+                f"({float(process.get('fd_utilization_percent', 0)):.1f}% observed utilization)."
+            )
+        findings.append(_finding(
+            "process-fd-limit", severity, "A process is approaching its open-file limit",
+            "A visible process has consumed most of its soft RLIMIT_NOFILE allowance. New opens, sockets, pipes or accepts may fail for that process; this does not identify the failing call site.",
+            facts,
+            hypotheses=["Inspect the service's descriptor lifecycle and the process-specific LimitNOFILE configuration before raising the limit."],
+            confidence="medium" if any(p.get("fd_count_is_lower_bound") for _, p in fd_risks) else "high",
+            inferences=["The listed process is close to its configured per-process descriptor ceiling."],
+        ))
+    if deleted_open:
+        deleted_open.sort(key=lambda item: item[0], reverse=True)
+        findings.append(_finding(
+            "process-deleted-open-files", "info", "Processes retain deleted files",
+            "Some open descriptors still reference unlinked files. Space or other resources may remain allocated until the final descriptor closes; this is not by itself evidence of a leak.",
+            [f"PID {process.get('pid')} {process.get('name')}: {int(count)} deleted open descriptors."
+             for count, process in deleted_open[:5]],
+            hypotheses=["Use service lifecycle tools to identify intentionally rotated logs, replaced binaries or stale temporary files; file paths are deliberately not collected."],
+            confidence="high",
+        ))
+
     # Resource growth requires repeated observations of the same PID incarnation.
     if history and len(history) >= 3:
         oldest = history[0]

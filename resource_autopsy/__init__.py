@@ -1,2 +1,2 @@
 """Resource Autopsy: evidence-backed Linux performance investigation."""
-__version__ = "0.6.0"
+__version__ = "0.7.0"

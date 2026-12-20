@@ -246,6 +246,36 @@ class InvestigationTests(unittest.TestCase):
         current["processes"][0]["starttime_ticks"] = 100
         self.assertNotIn("scheduler-runqueue-wait", [x["code"] for x in investigate(current, previous)])
 
+    def test_process_fd_limit_finding_uses_opt_in_descriptor_census(self):
+        current = sample()
+        current["process_fd_scan"] = {"enabled": True, "fd_entries_scanned": 128}
+        current["processes"] = [{"pid": 42, "name": "worker", "fd_count": 920,
+            "fd_limit_soft": 1024, "fd_utilization_percent": 89.84,
+            "fd_count_is_lower_bound": False, "deleted_open_files": 0}]
+        finding = next(x for x in investigate(current) if x["code"] == "process-fd-limit")
+        self.assertEqual(finding["severity"], "medium")
+        self.assertIn("89.8%", finding["evidence"]["measured_facts"][0])
+        self.assertIn("not identify", finding["summary"])
+
+    def test_process_fd_limit_finding_marks_truncated_counts_as_lower_bounds(self):
+        current = sample()
+        current["process_fd_scan"] = {"enabled": True}
+        current["processes"] = [{"pid": 43, "name": "truncated", "fd_count": 950,
+            "fd_limit_soft": 1000, "fd_utilization_percent": 95.0,
+            "fd_count_is_lower_bound": True, "deleted_open_files": 0}]
+        finding = next(x for x in investigate(current) if x["code"] == "process-fd-limit")
+        self.assertEqual(finding["severity"], "high")
+        self.assertEqual(finding["confidence"], "medium")
+        self.assertIn("at least", finding["evidence"]["measured_facts"][0])
+
+    def test_deleted_open_file_finding_is_informational(self):
+        current = sample()
+        current["process_fd_scan"] = {"enabled": True}
+        current["processes"] = [{"pid": 44, "name": "log-writer", "deleted_open_files": 6}]
+        finding = next(x for x in investigate(current) if x["code"] == "process-deleted-open-files")
+        self.assertEqual(finding["severity"], "info")
+        self.assertIn("not by itself evidence", finding["summary"])
+
     def test_cgroup_v1_failcnt_is_not_mislabeled_as_oom_kill(self):
         previous = sample(ts=200)
         previous["cgroups"] = {"version": 1, "memory_current": 900, "memory_max": 1000,

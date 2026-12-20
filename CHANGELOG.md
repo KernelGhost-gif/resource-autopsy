@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0
+
+- Add an opt-in per-process file-descriptor census with per-process RLIMIT_NOFILE soft/hard limits, descriptor type counts, access-mode aggregates, deleted-open-file counts and descriptor utilization.
+- Bound descriptor inspection to 128 entries per selected process and 8,192 entries per snapshot by default; record lower-bound/truncation metadata instead of implying a complete scan.
+- Add process-level open-file pressure and deleted-open-file findings, plus processes sort modes fd and threads.
+- Keep descriptor targets, paths, descriptor numbers and socket inodes out of stored snapshots.
+- Add 1,024 deterministic parser and scan-boundary regression vectors, alongside focused privacy, budget and investigation tests.
+
+
 ## 0.6.0
 
 - Keep extended procfs interfaces optional in `doctor`; permission-restricted slab/allocator files no longer downgrade the required collector health status.

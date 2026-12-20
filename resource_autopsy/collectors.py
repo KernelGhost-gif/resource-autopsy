@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .extended import collect_extended
+from .process_details import enrich_process_fd_details
 
 SCHEMA_VERSION = 1
 
@@ -772,7 +773,8 @@ def _disk_rates(before: dict[str, Any], after: dict[str, Any], elapsed: float) -
 
 
 def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/sys", interval: float = 0.15,
-                     process_limit: int = 200, network_attribution: bool = False) -> dict[str, Any]:
+                     process_limit: int = 200, network_attribution: bool = False,
+                     fd_attribution: bool = False) -> dict[str, Any]:
     """Collect one bounded snapshot and calculate rates across a short sampling window."""
     proc, sys = Path(proc_root), Path(sys_root)
     started = time.monotonic()
@@ -840,6 +842,11 @@ def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/s
         net["process_attribution"] = read_process_socket_owners(proc, processes)
     else:
         net["process_attribution"] = {"enabled": False, "reason": "Pass --network-attribution to map visible process socket ownership."}
+    fd_scan = (enrich_process_fd_details(proc, processes, per_process_limit=128, total_budget=8192)
+                if fd_attribution else {
+                    "enabled": False,
+                    "reason": "Pass --fd-attribution to enable the bounded per-process descriptor census."
+                })
     cgroups = _cgroups(proc, sys)
     extended = collect_extended(proc, sys, cpu, net, disk, cgroups)
     elapsed_total = max(0.001, time.monotonic() - started)
@@ -850,6 +857,7 @@ def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/s
             "sample": {"interval_seconds": round(elapsed, 4), "collection_seconds": round(elapsed_total, 4),
                        "process_limit": process_limit, "process_records": len(processes), "processes_scanned": max(process_count_a, process_count_b),
                        "process_scan_truncated": process_truncated_a or process_truncated_b},
+            "process_fd_scan": fd_scan,
             "cpu": cpu, "memory": memory, "disk": disk, "network": net,
             "cgroups": cgroups, "extended": extended, "processes": processes,
             "collector": {"backend": "procfs+sysfs", "ebpf": {"backend_enabled": False,

@@ -30,8 +30,10 @@ def _json(data: Any) -> str:
     return json.dumps(data, indent=2, sort_keys=True, allow_nan=False)
 
 
-def _snapshot(store: HistoryStore, interval: float, process_limit: int, network_attribution: bool = False) -> dict[str, Any]:
-    sample = collect_snapshot(interval=interval, process_limit=process_limit, network_attribution=network_attribution)
+def _snapshot(store: HistoryStore, interval: float, process_limit: int, network_attribution: bool = False,
+              fd_attribution: bool = False) -> dict[str, Any]:
+    sample = collect_snapshot(interval=interval, process_limit=process_limit,
+                              network_attribution=network_attribution, fd_attribution=fd_attribution)
     store.add(sample)
     return sample
 
@@ -79,7 +81,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
     store = _store(args)
-    sample = _snapshot(store, args.sample_interval, args.process_limit, getattr(args, "network_attribution", False))
+    sample = _snapshot(store, args.sample_interval, args.process_limit,
+                       getattr(args, "network_attribution", False), getattr(args, "fd_attribution", False))
     if args.json:
         print(_json(sample))
     else:
@@ -96,7 +99,8 @@ def cmd_monitor(args: argparse.Namespace) -> int:
             now = time.monotonic()
             if args.duration and now - started >= args.duration:
                 break
-            sample = _snapshot(store, min(0.5, max(0.05, args.interval / 3)), args.process_limit, args.network_attribution)
+            sample = _snapshot(store, min(0.5, max(0.05, args.interval / 3)), args.process_limit,
+                               args.network_attribution, getattr(args, "fd_attribution", False))
             history = store.history(12)
             prev = history[-2] if len(history) > 1 else None
             findings = investigate(sample, prev, history)
@@ -115,10 +119,11 @@ def cmd_monitor(args: argparse.Namespace) -> int:
     return 0
 
 
-def _latest_context(store: HistoryStore, sample_interval: float = 0.15, process_limit: int = 200):
+def _latest_context(store: HistoryStore, sample_interval: float = 0.15, process_limit: int = 200,
+                    fd_attribution: bool = False):
     latest = store.latest()
-    if latest is None:
-        latest = _snapshot(store, sample_interval, process_limit)
+    if latest is None or (fd_attribution and not latest.get("process_fd_scan", {}).get("enabled")):
+        latest = _snapshot(store, sample_interval, process_limit, fd_attribution=fd_attribution)
     history = store.history(100)
     previous = history[-2] if len(history) > 1 else None
     return latest, history, previous
@@ -126,7 +131,8 @@ def _latest_context(store: HistoryStore, sample_interval: float = 0.15, process_
 
 def cmd_investigate(args: argparse.Namespace) -> int:
     store = _store(args)
-    sample, history, previous = _latest_context(store, args.sample_interval, args.process_limit)
+    sample, history, previous = _latest_context(store, args.sample_interval, args.process_limit,
+                                               getattr(args, "fd_attribution", False))
     findings = investigate(sample, previous, history)
     regressions = baseline_regressions(sample, store.get_baseline())
     if args.json:
@@ -190,7 +196,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
 
 def cmd_processes(args: argparse.Namespace) -> int:
     store = _store(args)
-    sample, _, _ = _latest_context(store, args.sample_interval, args.process_limit)
+    sample, _, _ = _latest_context(store, args.sample_interval, args.process_limit, args.sort == "fd")
     processes = sample.get("processes", [])
     if args.sort == "memory":
         processes = sorted(processes, key=lambda p: p.get("rss_bytes", 0), reverse=True)
@@ -198,15 +204,21 @@ def cmd_processes(args: argparse.Namespace) -> int:
         processes = sorted(processes, key=lambda p: p.get("read_bytes_per_second", 0) + p.get("write_bytes_per_second", 0), reverse=True)
     elif args.sort == "wait":
         processes = sorted(processes, key=lambda p: p.get("schedstat_wait_ns", 0), reverse=True)
+    elif args.sort == "fd":
+        processes = sorted(processes, key=lambda p: (p.get("fd_utilization_percent") or -1, p.get("fd_count", 0)), reverse=True)
+    elif args.sort == "threads":
+        processes = sorted(processes, key=lambda p: p.get("threads", 0), reverse=True)
     else:
         processes = sorted(processes, key=lambda p: p.get("cpu_percent", 0), reverse=True)
     if args.json:
         print(_json(processes))
     else:
-        print(f"{'PID':>7} {'CPU%':>7} {'RSS':>12} {'READ/s':>12} {'WRITE/s':>12} {'THR':>5} NAME")
+        print(f"{'PID':>7} {'CPU%':>7} {'RSS':>12} {'READ/s':>12} {'WRITE/s':>12} {'THR':>5} {'FD':>6} {'FD%':>6} NAME")
         for p in processes[:args.limit]:
             from .reports import format_bytes
-            print(f"{p.get('pid', 0):>7} {p.get('cpu_percent', 0):>6.1f} {format_bytes(p.get('rss_bytes')):>12} {format_bytes(p.get('read_bytes_per_second')):>12} {format_bytes(p.get('write_bytes_per_second')):>12} {p.get('threads', 0):>5} {p.get('name', '')[:36]}")
+            fd_pct = p.get('fd_utilization_percent')
+            fd_pct_text = f"{fd_pct:.1f}" if isinstance(fd_pct, (int, float)) else "n/a"
+            print(f"{p.get('pid', 0):>7} {p.get('cpu_percent', 0):>6.1f} {format_bytes(p.get('rss_bytes')):>12} {format_bytes(p.get('read_bytes_per_second')):>12} {format_bytes(p.get('write_bytes_per_second')):>12} {p.get('threads', 0):>5} {p.get('fd_count', 0):>6} {fd_pct_text:>6} {p.get('name', '')[:36]}")
     return 0
 
 
@@ -420,6 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("snapshot", help="Capture one bounded system snapshot")
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
+    p.add_argument("--fd-attribution", action="store_true", help="Run the bounded, path-free per-process file-descriptor census")
     p.add_argument("--json", action="store_true"); p.add_argument("--network-attribution", action="store_true", help="Map visible socket inodes to selected process IDs (no byte counters)"); p.set_defaults(func=cmd_snapshot)
 
     p = sub.add_parser("monitor", help="Record a time series and show the live dashboard")
@@ -427,6 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--process-limit", type=int, default=200); p.add_argument("--retention-days", type=int, default=14)
     p.add_argument("--max-snapshots", type=int, default=100000); p.add_argument("--json", action="store_true")
     p.add_argument("--clear", action="store_true", help="Redraw terminal dashboard when attached to a TTY"); p.add_argument("--network-attribution", action="store_true", help="Map visible socket inodes to selected process IDs (no byte counters)")
+    p.add_argument("--fd-attribution", action="store_true", help="Collect bounded descriptor counts/types and open-file limits per selected process")
     p.set_defaults(func=cmd_monitor)
 
     p = sub.add_parser("benchmark", help="Measure collector CPU, memory and snapshot storage overhead")
@@ -441,10 +455,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("investigate", help="Explain current bottleneck indicators")
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
+    p.add_argument("--fd-attribution", action="store_true", help="Include bounded per-process descriptor census in this investigation")
     p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_investigate)
 
-    p = sub.add_parser("processes", help="Show per-process CPU, memory, I/O or scheduler wait")
-    p.add_argument("--sort", choices=("cpu", "memory", "io", "wait"), default="cpu"); p.add_argument("--limit", type=int, default=30)
+    p = sub.add_parser("processes", help="Show per-process CPU, memory, I/O, scheduler wait, thread count or file-descriptor usage")
+    p.add_argument("--sort", choices=("cpu", "memory", "io", "wait", "threads", "fd"), default="cpu"); p.add_argument("--limit", type=int, default=30)
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=500)
     p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_processes)
 
