@@ -12,7 +12,7 @@
 - Add historical report trends for softnet drops, TCP transmit queues and dirty/writeback memory.
 - Harden history writes and imports against invalid schemas, non-finite timestamps, oversized decoded snapshots and partial imports after a malformed trailing record.
 - Add database integrity verification and history/WAL/SHM size reporting via `autopsy verify` and `autopsy history`.
-- Add 37 regression tests across extended parsers, investigation rules, history integrity and new CLI workflows.
+- Add 38 regression tests across extended parsers, investigation rules, history integrity and new CLI workflows.
 
 ## 0.5.0
 
