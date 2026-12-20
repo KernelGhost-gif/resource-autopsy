@@ -85,6 +85,51 @@ class InvestigationTests(unittest.TestCase):
         self.assertTrue(any("do not prove" in fact for fact in facts))
         self.assertEqual(finding["confidence"], "medium")
 
+    def test_cpu_steal_time_is_reported_separately(self):
+        current = sample()
+        current["cpu"]["steal_percent"] = 18.5
+        finding = next(x for x in investigate(current) if x["code"] == "cpu-steal-time")
+        self.assertIn("18.50%", finding["evidence"]["measured_facts"][0])
+        self.assertEqual(finding["severity"], "high")
+
+    def test_direct_reclaim_requires_pressure_context(self):
+        current = sample(mem_psi=4)
+        current["memory"]["direct_reclaim_pages_per_second"] = 250
+        current["memory"]["direct_reclaim_reclaimed_pages_per_second"] = 80
+        current["memory"]["major_faults_per_second"] = 2
+        finding = next(x for x in investigate(current) if x["code"] == "memory-direct-reclaim")
+        self.assertIn("250.0 pages/s", finding["evidence"]["measured_facts"][0])
+        quiet = sample()
+        quiet["memory"]["direct_reclaim_pages_per_second"] = 250
+        self.assertNotIn("memory-direct-reclaim", {x["code"] for x in investigate(quiet)})
+
+    def test_inode_exhaustion_is_distinct_from_byte_capacity(self):
+        current = sample()
+        current["disk"]["filesystems"] = [{
+            "mount": "/var", "used_percent": 45, "inode_used_percent": 99,
+            "inode_available": 100, "inode_total": 10000,
+        }]
+        finding = next(x for x in investigate(current) if x["code"] == "filesystem-inode-exhaustion")
+        self.assertEqual(finding["severity"], "high")
+        self.assertIn("100 available", finding["evidence"]["measured_facts"][0])
+
+    def test_high_thermal_zone_is_not_mislabeled_as_cpu_throttling(self):
+        current = sample()
+        current["cpu"]["thermal"] = {"maximum_celsius": 91, "zones": [
+            {"zone": "thermal_zone0", "type": "cpu", "celsius": 91}
+        ]}
+        finding = next(x for x in investigate(current) if x["code"] == "thermal-temperature-elevated")
+        self.assertNotIn("throttling", finding["title"].lower())
+        self.assertIn("91.0", finding["evidence"]["measured_facts"][0])
+
+    def test_cgroup_io_deltas_are_reported_when_storage_pressure_exists(self):
+        previous = sample(ts=100, io_psi=8)
+        previous["cgroups"] = {"io_devices": [{"device": "8:0", "rbytes": 1000, "wbytes": 2000}]}
+        current = sample(ts=110, io_psi=8)
+        current["cgroups"] = {"io_devices": [{"device": "8:0", "rbytes": 20_000_000, "wbytes": 30_000_000}]}
+        finding = next(x for x in investigate(current, previous) if x["code"] == "cgroup-io-activity")
+        self.assertIn("8:0", finding["evidence"]["measured_facts"][0])
+
     def test_network_drop_finding_uses_measured_interface_delta(self):
         current = sample()
         current["network"]["interfaces"] = {"eth0": {"rx_drops_delta": 3, "tx_drops_delta": 0,

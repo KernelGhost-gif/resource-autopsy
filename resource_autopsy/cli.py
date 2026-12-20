@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import importlib.util
 import os
 import sys
@@ -188,6 +189,8 @@ def cmd_processes(args: argparse.Namespace) -> int:
         processes = sorted(processes, key=lambda p: p.get("rss_bytes", 0), reverse=True)
     elif args.sort == "io":
         processes = sorted(processes, key=lambda p: p.get("read_bytes_per_second", 0) + p.get("write_bytes_per_second", 0), reverse=True)
+    elif args.sort == "wait":
+        processes = sorted(processes, key=lambda p: p.get("schedstat_wait_ns", 0), reverse=True)
     else:
         processes = sorted(processes, key=lambda p: p.get("cpu_percent", 0), reverse=True)
     if args.json:
@@ -198,6 +201,58 @@ def cmd_processes(args: argparse.Namespace) -> int:
             from .reports import format_bytes
             print(f"{p.get('pid', 0):>7} {p.get('cpu_percent', 0):>6.1f} {format_bytes(p.get('rss_bytes')):>12} {format_bytes(p.get('read_bytes_per_second')):>12} {format_bytes(p.get('write_bytes_per_second')):>12} {p.get('threads', 0):>5} {p.get('name', '')[:36]}")
     return 0
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    store = _store(args)
+    sample, _, _ = _latest_context(store, args.sample_interval, args.process_limit)
+    rows = [{"device": name, **values} for name, values in sample.get("disk", {}).get("devices", {}).items()]
+    rows.sort(key=lambda x: (_number_for_cli(x.get("busy_percent")), _number_for_cli(x.get("io_operations_per_second"))), reverse=True)
+    if args.json:
+        print(_json(rows)); return 0
+    if not rows:
+        print("No block-device counters were exposed by /proc/diskstats."); return 0
+    from .reports import format_bytes
+    print(f"{'DEVICE':<18} {'READ/s':>12} {'WRITE/s':>12} {'BUSY':>8} {'IOPS':>10} {'QUEUE':>8} {'R LAT':>9} {'W LAT':>9} {'DISCARD/s':>12}")
+    for row in rows[:args.limit]:
+        print(f"{row['device']:<18.18} {format_bytes(row.get('read_bytes_per_second')):>12} "
+              f"{format_bytes(row.get('write_bytes_per_second')):>12} {row.get('busy_percent', 0):>7.1f}% "
+              f"{row.get('io_operations_per_second', 0):>10.1f} {row.get('average_queue_depth', 0):>8.2f} "
+              f"{str(row.get('read_latency_ms') if row.get('read_latency_ms') is not None else 'n/a'):>9} "
+              f"{str(row.get('write_latency_ms') if row.get('write_latency_ms') is not None else 'n/a'):>9} "
+              f"{format_bytes(row.get('discard_bytes_per_second')):>12}")
+    return 0
+
+
+def cmd_interfaces(args: argparse.Namespace) -> int:
+    store = _store(args)
+    sample, _, _ = _latest_context(store, args.sample_interval, args.process_limit)
+    network = sample.get("network", {})
+    rates, metadata = network.get("interfaces", {}), network.get("interface_metadata", {})
+    rows = [{"interface": name, **metadata.get(name, {}), **rates.get(name, {})}
+            for name in sorted(set(rates) | set(metadata))]
+    rows.sort(key=lambda x: _number_for_cli(x.get("rx_bytes_per_second")) +
+              _number_for_cli(x.get("tx_bytes_per_second")), reverse=True)
+    if args.json:
+        print(_json(rows)); return 0
+    if not rows:
+        print("No network interfaces were exposed by procfs/sysfs."); return 0
+    from .reports import format_bytes
+    print(f"{'INTERFACE':<16} {'STATE':<10} {'SPEED':>10} {'RX/s':>12} {'TX/s':>12} {'DROPS':>8} {'DRIVER':<16}")
+    for row in rows[:args.limit]:
+        speed = f"{row['speed_mbps']} Mb/s" if row.get("speed_mbps") is not None else "n/a"
+        drops = row.get("rx_drops_delta", 0) + row.get("tx_drops_delta", 0)
+        print(f"{row['interface']:<16.16} {row.get('operstate', 'unknown'):<10.10} {speed:>10} "
+              f"{format_bytes(row.get('rx_bytes_per_second')):>12} {format_bytes(row.get('tx_bytes_per_second')):>12} "
+              f"{drops:>8} {str(row.get('driver') or 'n/a'):<16.16}")
+    return 0
+
+
+def _number_for_cli(value: Any) -> float:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
 
 
 def cmd_pressure(args: argparse.Namespace) -> int:
@@ -316,10 +371,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
     p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_investigate)
 
-    p = sub.add_parser("processes", help="Show per-process CPU, memory and I/O")
-    p.add_argument("--sort", choices=("cpu", "memory", "io"), default="cpu"); p.add_argument("--limit", type=int, default=30)
+    p = sub.add_parser("processes", help="Show per-process CPU, memory, I/O or scheduler wait")
+    p.add_argument("--sort", choices=("cpu", "memory", "io", "wait"), default="cpu"); p.add_argument("--limit", type=int, default=30)
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=500)
     p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_processes)
+
+    p = sub.add_parser("devices", help="Show per-device block I/O rates, queueing, latency and discard activity")
+    p.add_argument("--limit", type=int, default=20); p.add_argument("--sample-interval", type=float, default=.15)
+    p.add_argument("--process-limit", type=int, default=200); p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_devices)
+
+    p = sub.add_parser("interfaces", help="Show network interface rates and link properties")
+    p.add_argument("--limit", type=int, default=30); p.add_argument("--sample-interval", type=float, default=.15)
+    p.add_argument("--process-limit", type=int, default=200); p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_interfaces)
 
     p = sub.add_parser("pressure", help="Show CPU, memory and I/O PSI stall data")
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
@@ -382,18 +447,30 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 def _duration(value: str) -> float:
     text = str(value).strip().lower()
     units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    if text[-1:] in units:
-        return float(text[:-1]) * units[text[-1]]
-    return float(text)
+    number = float(text[:-1]) * units[text[-1]] if text[-1:] in units else float(text)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("duration must be a finite, non-negative number")
+    return number
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        if getattr(args, "sample_interval", .15) < 0 or getattr(args, "process_limit", 1) < 1 or getattr(args, "samples", 1) < 1:
-            parser.error("sample interval must be non-negative and process limit must be positive")
-        if getattr(args, "command", "") == "trace" and (args.duration <= 0 or args.duration > 300):
+        sample_interval = getattr(args, "sample_interval", .15)
+        process_limit = getattr(args, "process_limit", 1)
+        samples = getattr(args, "samples", 1)
+        if not math.isfinite(sample_interval) or sample_interval < 0:
+            parser.error("sample interval must be finite and non-negative")
+        if process_limit < 1 or process_limit > 10000 or samples < 1:
+            parser.error("process limit must be between 1 and 10000; sample count must be positive")
+        if getattr(args, "limit", 1) < 1:
+            parser.error("output limit must be positive")
+        if getattr(args, "command", "") == "monitor" and (not math.isfinite(args.interval) or args.interval <= 0):
+            parser.error("monitor interval must be finite and positive")
+        if getattr(args, "command", "") == "monitor" and (not math.isfinite(args.duration) or args.duration < 0):
+            parser.error("monitor duration must be finite and non-negative")
+        if getattr(args, "command", "") == "trace" and (not math.isfinite(args.duration) or args.duration <= 0 or args.duration > 300):
             parser.error("trace duration must be between 0 and 300 seconds")
         return int(args.func(args))
     except (OSError, ValueError, json.JSONDecodeError) as exc:

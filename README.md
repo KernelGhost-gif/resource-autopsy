@@ -2,16 +2,16 @@
 
 **Find evidence for why a Linux machine is slow.** Resource Autopsy samples Linux kernel interfaces, correlates resource pressure, retains history and emits investigations that explicitly distinguish measured facts from correlations and hypotheses.
 
-> Status: early, usable implementation (`0.4.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
+> Status: early, usable implementation (`0.5.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
 
 ## What it measures
 
 | Area | Measurements | Source |
 |---|---|---|
-| CPU | Aggregate and per-core busy time, process CPU rate, context-switch/fork rates, runnable and blocked queues, load average, CPU PSI | `/proc/stat`, `/proc/loadavg`, `/proc/[pid]/*`, `/proc/pressure/cpu` |
+| CPU | Aggregate and per-core busy time, user/system/iowait/steal decomposition, process CPU rate, context-switch/fork rates, runnable and blocked queues, load average, CPU PSI, optional frequency and thermal zones | `/proc/stat`, `/proc/loadavg`, `/proc/[pid]/*`, `/proc/pressure/cpu`, sysfs cpufreq/thermal |
 | Memory | RAM and swap, per-process RSS/virtual size, page-fault and swap activity, reclaim counters, OOM counter deltas, memory PSI | `/proc/meminfo`, `/proc/vmstat`, `/proc/[pid]/status`, `/proc/pressure/memory` |
 | Cgroups | v2 and v1 memory current/maximum/peak/events, CPU quota and throttling counters, CPU accounting and blkio service data where mounted | `/proc/self/cgroup`, `/proc/self/mountinfo`, cgroupfs |
-| Storage | Block-device read/write throughput, operation rate, busy time, mean read/write completion latency, per-process read/write byte rates, filesystem capacity, I/O PSI | `/proc/diskstats`, `/proc/[pid]/io`, `/proc/mounts`, `statvfs`, `/proc/pressure/io` |
+| Storage | Block-device read/write throughput, discard/flush rates and latency where exposed, operation rate, busy time, queue depth, read/write completion latency, per-process read/write byte rates, filesystem byte and inode capacity, I/O PSI | `/proc/diskstats`, `/proc/[pid]/io`, `/proc/mounts`, `statvfs`, `/proc/pressure/io` |
 | Network | Per-interface byte rates, packet errors/drops, TCP states and retransmission counters; optional process socket-owner mapping | `/proc/net/dev`, `/proc/net/snmp`, `/proc/net/netstat`, `/proc/net/tcp*`, `/proc/PID/fd` |
 
 The default backend is Python standard library plus procfs/sysfs. It does not need `psutil`, a daemon, eBPF, or permanent root. Collection is read-only. Process visibility, I/O counters, cgroup views and PSI depend on kernel configuration, namespaces and permissions.
@@ -59,6 +59,15 @@ autopsy processes --sort io
 # Inspect pressure stall information
 autopsy pressure
 
+# Inspect block-device rates, queueing, latency, discard and flush counters
+autopsy devices --limit 10
+
+# Inspect interface link properties and traffic rates
+autopsy interfaces
+
+# Inspect processes accumulating scheduler wait time
+autopsy processes --sort wait
+
 # Measure collector overhead (CPU duty, peak RSS and serialized storage)
 autopsy benchmark --samples 5
 
@@ -85,7 +94,7 @@ The default database is `${XDG_STATE_HOME:-~/.local/state}/resource-autopsy/hist
 
 The collector reads counters twice over a short configurable sampling window. Rates are computed from counter deltas, not guessed from cumulative counters. `monitor` persists compressed timestamped samples in SQLite. `compare` describes changes between recorded points; `baseline` stores median values to reduce sensitivity to outliers.
 
-The rule engine looks for patterns such as high CPU utilization together with a queued run queue or CPU PSI, per-process scheduler run-queue wait deltas from `/proc/PID/schedstat`, memory PSI stalls, simultaneous swap traffic and memory pressure, OOM counter increments, I/O PSI/device busy time with per-process I/O attribution candidates, filesystem capacity pressure, high context-switch activity with runnable work, cgroup CPU throttling, cgroup memory limits and growing process RSS across repeated samples. With at least eight observations over 30 seconds, it also reports strong Pearson co-movement between selected resource signals. These temporal correlations are descriptive only: they do not establish direction or causality.
+The rule engine looks for patterns such as high CPU utilization together with a queued run queue or CPU PSI, guest CPU steal time, per-process scheduler run-queue wait deltas from `/proc/PID/schedstat`, memory PSI stalls and direct reclaim, simultaneous swap traffic and memory pressure, OOM counter increments, I/O PSI/device busy time with per-process I/O attribution candidates, filesystem byte and inode capacity pressure, elevated thermal-zone readings, high context-switch activity with runnable work, cgroup CPU throttling, cgroup memory limits, cgroup block-I/O deltas and growing process RSS across repeated samples. With at least eight observations over 30 seconds, it also reports strong Pearson co-movement between selected resource signals. These temporal correlations are descriptive only: they do not establish direction or causality.
 
 Each finding includes:
 
@@ -136,8 +145,10 @@ Tracing qualifications:
 - Network interface throughput and TCP retransmission counters in the default procfs snapshots are system-wide. Optional `--network-attribution` maps visible socket inodes to selected PIDs through `/proc/PID/fd`; it reports socket ownership counts, not byte throughput. The optional `autopsy trace --profile network` BCC backend adds successful TCP send/receive syscall byte counts by process TGID, with the accounting limitations documented above.
 - OOM evidence is based on vmstat/cgroup event counter deltas. Cgroup v1 `memory.failcnt` is reported as a memory-limit event, not as an OOM kill. Counters do not identify the victim PID or replace kernel/service logs.
 - Process records retained in snapshots are bounded by `--process-limit` (default 200, hard maximum 10,000). Retention round-robins the leading CPU, I/O and resident-memory consumers so `autopsy processes --sort io` can include I/O-heavy PIDs that are not CPU or RSS leaders. The lightweight procfs PID scan itself is capped at 20,000 by default. Process I/O rates are deltas from `/proc/PID/io` and are limited to visible PIDs; the scan can be truncated, permissions can hide counters, and buffered or child-process activity may not map neatly to the process doing useful work. Processes can start or exit during sampling; PID plus start-time identity avoids attributing counters across PID reuse. Per-process scheduler wait is available only for processes retained in consecutive samples and kernels exposing `/proc/PID/schedstat`.
-- Device utilization and average completion latency are derived from `/proc/diskstats` deltas where the kernel provides those fields. Storage-pressure findings include the highest observed per-process read/write rates from the retained PID set as investigation leads, not proof of causality. Device-mapper, RAID, virtual disks and network filesystems can make attribution ambiguous.
+- Device utilization and average completion latency are derived from `/proc/diskstats` deltas where the kernel provides those fields. Extended kernels may also expose discard and flush counters. `autopsy devices` shows these rates, and `autopsy interfaces` shows sysfs link metadata without collecting MAC addresses. Filesystem inode capacity is calculated through `statvfs`; a filesystem can run out of inodes while retaining free bytes. Storage-pressure findings include the highest observed per-process read/write rates from the retained PID set as investigation leads, not proof of causality. Device-mapper, RAID, virtual disks and network filesystems can make attribution ambiguous.
 - The optional BCC/eBPF trace backend provides bounded scheduler wake-to-run, TCP syscall-byte, block-request and mutex/rwsem slow-path measurements. The default procfs collector remains usable without BCC or elevated privileges. The trace backend does not yet provide UDP accounting, per-device/per-process block attribution, spinlock profiling or comprehensive tracepoint coverage.
+- CPU steal time is derived from `/proc/stat` and indicates time a guest vCPU was not scheduled by its hypervisor; it does not expose the host-side cause. Optional CPU frequency and thermal-zone readings come from sysfs and vary by platform. A high thermal-zone temperature is not automatically proof of CPU throttling, and sensor labels/trip points must be interpreted for the hardware.
+- Direct-reclaim rates use vmstat page counters and are a pressure clue only when considered alongside PSI, major faults and workload context. Cgroup v2 `io.stat` counters are retained both as raw lines and parsed per-device cumulative counters; cross-snapshot deltas refer to the observed cgroup, not individual processes.
 - The sampler itself consumes CPU and memory. Keep collection intervals sensible on overloaded hosts; use 2–5 seconds for routine monitoring and short intervals only during focused diagnosis. `sample.collection_seconds` exposes the time spent in a sample. `autopsy benchmark` measures in-process CPU duty, peak RSS and serialized snapshot size; it is a practical estimate, not an isolated hardware benchmark.
 - SQLite retention bounds the number and age of logical records. The SQLite file may retain unused pages after pruning; use `sqlite3 history.sqlite3 'VACUUM;'` during maintenance if filesystem space must be reclaimed. Do not run VACUUM during a live incident capture.
 

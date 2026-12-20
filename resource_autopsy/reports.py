@@ -39,11 +39,17 @@ def text_report(snapshot: dict[str, Any], findings: list[dict[str, Any]],
     lines = [f"RESOURCE AUTOPSY — {snapshot.get('host', {}).get('hostname', 'unknown host')}",
              f"Captured: {__import__('datetime').datetime.fromtimestamp(snapshot.get('timestamp', 0)).astimezone().isoformat(timespec='seconds')}",
              f"Kernel: {snapshot.get('host', {}).get('kernel', 'unknown')} | CPUs: {snapshot.get('host', {}).get('cpu_count', 'n/a')}", "",
-             "RESOURCE SUMMARY", f"  CPU       {_bar(float(cpu.get('utilization_percent') or 0))}  run queue={cpu.get('run_queue', 'n/a')}",
+             "RESOURCE SUMMARY", f"  CPU       {_bar(float(cpu.get('utilization_percent') or 0))}  run queue={cpu.get('run_queue', 'n/a')}  steal={cpu.get('steal_percent', 'n/a')}%",
              f"  Memory    {_bar(float(mem.get('used_percent') or 0))}  {format_bytes(mem.get('used_bytes'))} / {format_bytes(mem.get('MemTotal'))}",
              f"  Swap      {format_bytes(mem.get('swap_used_bytes'))} / {format_bytes(mem.get('swap_total_bytes'))}",
              f"  PSI       CPU some={cpu.get('pressure', {}).get('some', {}).get('avg10', 'n/a')}% | memory some={mem.get('pressure', {}).get('some', {}).get('avg10', 'n/a')}% | I/O some={snapshot.get('disk', {}).get('pressure', {}).get('some', {}).get('avg10', 'n/a')}%",
              f"  Sample    {snapshot.get('sample', {}).get('collection_seconds', 'n/a')}s collector time | {snapshot.get('sample', {}).get('process_records', 0)} processes observed", ""]
+    thermal_max = cpu.get("thermal", {}).get("maximum_celsius")
+    if thermal_max is not None:
+        lines.append(f"  Thermal   highest exposed zone={thermal_max} °C")
+    frequency = cpu.get("frequency", {}).get("average_current_mhz")
+    if frequency is not None:
+        lines.append(f"  Frequency average current={frequency} MHz")
     lines.append("INVESTIGATION FINDINGS")
     if not findings:
         lines.append("  No configured investigation threshold was crossed in this sample. This is not proof that no performance issue exists.")
@@ -59,6 +65,22 @@ def text_report(snapshot: dict[str, Any], findings: list[dict[str, Any]],
         lines.extend(["", "BASELINE REGRESSION CANDIDATES (not a controlled benchmark)"])
         for item in baseline_deltas:
             lines.append(f"  {item['metric']}: baseline {item['baseline']} -> current {item['current']} (delta +{item['delta']})")
+    devices = snapshot.get("disk", {}).get("devices", {})
+    if devices:
+        lines.extend(["", "BLOCK DEVICES (sampled)"])
+        for name, metrics in sorted(devices.items(), key=lambda item: _finite_number(item[1].get("busy_percent")), reverse=True)[:5]:
+            lines.append(f"  {name:<14} busy={metrics.get('busy_percent', 0):>5.1f}% "
+                         f"read={format_bytes(metrics.get('read_bytes_per_second'))}/s "
+                         f"write={format_bytes(metrics.get('write_bytes_per_second'))}/s "
+                         f"discard={format_bytes(metrics.get('discard_bytes_per_second'))}/s")
+    interfaces = snapshot.get("network", {}).get("interfaces", {})
+    if interfaces:
+        lines.extend(["", "NETWORK INTERFACES (sampled)"])
+        for name, metrics in sorted(interfaces.items(), key=lambda item: _finite_number(item[1].get("rx_bytes_per_second")) + _finite_number(item[1].get("tx_bytes_per_second")), reverse=True)[:5]:
+            metadata = snapshot.get("network", {}).get("interface_metadata", {}).get(name, {})
+            lines.append(f"  {name:<14} {metadata.get('operstate', 'unknown'):<8} "
+                         f"RX={format_bytes(metrics.get('rx_bytes_per_second'))}/s "
+                         f"TX={format_bytes(metrics.get('tx_bytes_per_second'))}/s")
     processes = snapshot.get("processes", [])[:8]
     if processes:
         lines.extend(["", "TOP PROCESSES (sampled)", "  PID      CPU%    RSS          READ/s       WRITE/s    PROCESS"])
@@ -111,7 +133,7 @@ def dashboard(snapshot: dict[str, Any], findings: list[dict[str, Any]], count: i
     cpu = snapshot.get("cpu", {})
     mem = snapshot.get("memory", {})
     out = ["RESOURCE AUTOPSY  |  live host investigation", f"{snapshot.get('host', {}).get('hostname')}  kernel {snapshot.get('host', {}).get('kernel')}",
-           "=" * 76, f"CPU     {_bar(float(cpu.get('utilization_percent') or 0))}  run queue {cpu.get('run_queue')}",
+           "=" * 76, f"CPU     {_bar(float(cpu.get('utilization_percent') or 0))}  run queue {cpu.get('run_queue')}  steal {cpu.get('steal_percent', 'n/a')}%",
            f"RAM     {_bar(float(mem.get('used_percent') or 0))}  PSI some {_psi_text(mem)}%",
            f"I/O PSI some {snapshot.get('disk', {}).get('pressure', {}).get('some', {}).get('avg10', 'n/a')}%    CPU PSI some {cpu.get('pressure', {}).get('some', {}).get('avg10', 'n/a')}%",
            f"Recorded snapshots: {count}  | DB: {db_path}", "", "CURRENT FINDINGS"]

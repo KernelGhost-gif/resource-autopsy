@@ -88,13 +88,21 @@ def read_cpu_stat(proc: Path) -> dict[str, Any]:
 
 
 def _cpu_rate(before: dict[str, Any], after: dict[str, Any], elapsed: float) -> dict[str, Any]:
-    def calculate(a: dict[str, int], b: dict[str, int]) -> float | None:
-        keys = set(a) | set(b)
+    def deltas(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
         # guest and guest_nice are already included in user/nice in /proc/stat.
-        delta = {k: max(0, b.get(k, 0) - a.get(k, 0)) for k in keys if k not in ("guest", "guest_nice")}
+        keys = (set(a) | set(b)) - {"guest", "guest_nice"}
+        return {k: max(0, b.get(k, 0) - a.get(k, 0)) for k in keys}
+
+    def calculate(a: dict[str, int], b: dict[str, int]) -> float | None:
+        delta = deltas(a, b)
         total = sum(delta.values())
         idle = delta.get("idle", 0) + delta.get("iowait", 0)
         return round(100.0 * (total - idle) / total, 2) if total > 0 else None
+
+    aggregate_delta = deltas(before.get("counters", {}), after.get("counters", {}))
+    total_ticks = sum(aggregate_delta.values())
+    def share(keys: tuple[str, ...]) -> float | None:
+        return round(100.0 * sum(aggregate_delta.get(key, 0) for key in keys) / total_ticks, 2) if total_ticks else None
     cores = {}
     old = before.get("cores_counters", {})
     new = after.get("cores_counters", {})
@@ -102,6 +110,10 @@ def _cpu_rate(before: dict[str, Any], after: dict[str, Any], elapsed: float) -> 
         cores[name] = calculate(old[name], new[name])
     ctxt_delta = max(0, after.get("context_switches", 0) - before.get("context_switches", 0))
     return {"utilization_percent": calculate(before.get("counters", {}), after.get("counters", {})),
+            "user_percent": share(("user", "nice")),
+            "system_percent": share(("system", "irq", "softirq")),
+            "iowait_percent": share(("iowait",)),
+            "steal_percent": share(("steal",)),
             "per_core_percent": cores,
             "context_switches_per_second": round(ctxt_delta / max(elapsed, 0.001), 2),
             "forks_per_second": round(max(0, after.get("forks", 0) - before.get("forks", 0)) / max(elapsed, 0.001), 2),
@@ -148,6 +160,96 @@ def read_netdev(proc: Path) -> dict[str, dict[str, int]]:
     return result
 
 
+def read_network_metadata(sys: Path) -> dict[str, dict[str, Any]]:
+    """Read interface link properties from sysfs without collecting MAC addresses."""
+    result: dict[str, dict[str, Any]] = {}
+    try:
+        entries = list((sys / "class" / "net").iterdir())
+    except OSError:
+        return result
+    for entry in entries:
+        speed = _int(_read(entry / "speed", "-1"), -1)
+        driver = ""
+        driver_link = entry / "device" / "driver"
+        try:
+            if driver_link.is_symlink():
+                driver = os.readlink(driver_link).rstrip("/").split("/")[-1]
+        except OSError:
+            pass
+        result[entry.name] = {
+            "speed_mbps": speed if speed >= 0 else None,
+            "duplex": _read(entry / "duplex").strip() or None,
+            "operstate": _read(entry / "operstate").strip() or "unknown",
+            "mtu": _int(_read(entry / "mtu")) or None,
+            "driver": driver or None,
+        }
+    return result
+
+
+def read_platform_telemetry(sys: Path) -> dict[str, Any]:
+    """Read optional cpufreq and thermal-zone properties from sysfs."""
+    frequencies = []
+    cpu_root = sys / "devices" / "system" / "cpu"
+    try:
+        cpu_entries = sorted((x for x in cpu_root.iterdir()
+                              if re.fullmatch(r"cpu\d+", x.name)),
+                             key=lambda x: int(x.name[3:]))
+    except OSError:
+        cpu_entries = []
+    for cpu in cpu_entries:
+        path = cpu / "cpufreq"
+        current = _int(_read(path / "scaling_cur_freq") or _read(path / "cpuinfo_cur_freq"))
+        minimum = _int(_read(path / "scaling_min_freq"))
+        maximum = _int(_read(path / "scaling_max_freq"))
+        governor = _read(path / "scaling_governor").strip()
+        if current or minimum or maximum or governor:
+            frequencies.append({
+                "cpu": cpu.name,
+                "current_mhz": round(current / 1000, 2) if current else None,
+                "min_mhz": round(minimum / 1000, 2) if minimum else None,
+                "max_mhz": round(maximum / 1000, 2) if maximum else None,
+                "governor": governor or None,
+            })
+    current_values = [x["current_mhz"] for x in frequencies if x["current_mhz"] is not None]
+    frequency = {
+        "available": bool(frequencies), "cpus": frequencies[:256],
+        "average_current_mhz": round(sum(current_values) / len(current_values), 2) if current_values else None,
+        "minimum_current_mhz": min(current_values) if current_values else None,
+        "maximum_current_mhz": max(current_values) if current_values else None,
+    }
+
+    zones = []
+    thermal_root = sys / "class" / "thermal"
+    try:
+        thermal_entries = sorted(thermal_root.glob("thermal_zone*"))
+    except OSError:
+        thermal_entries = []
+    for zone in thermal_entries[:128]:
+        try:
+            temp_millic = int(_read(zone / "temp").strip())
+        except ValueError:
+            continue
+        trip_points = []
+        for trip in zone.glob("trip_point_*_temp"):
+            try:
+                trip_millic = int(_read(trip).strip())
+            except ValueError:
+                continue
+            type_path = trip.with_name(trip.name[:-5] + "type")
+            trip_points.append({"type": _read(type_path).strip() or "unknown",
+                                "celsius": round(trip_millic / 1000, 2)})
+        zones.append({"zone": zone.name,
+                      "type": _read(zone / "type").strip() or "unknown",
+                      "celsius": round(temp_millic / 1000, 2),
+                      "trip_points": trip_points})
+    temperatures = [x["celsius"] for x in zones]
+    return {
+        "cpu_frequency": frequency,
+        "thermal": {"available": bool(zones), "zones": zones,
+                    "maximum_celsius": max(temperatures) if temperatures else None},
+    }
+
+
 def read_diskstats(proc: Path) -> dict[str, dict[str, int]]:
     result = {}
     for line in _read(proc / "diskstats").splitlines():
@@ -160,11 +262,18 @@ def read_diskstats(proc: Path) -> dict[str, dict[str, int]]:
                         bool(re.fullmatch(r"(?:nvme\d+n\d+p|mmcblk\d+p)\d+", name)))
         if is_partition:
             continue
-        result[name] = {"reads_completed": _int(f[3]), "sectors_read": _int(f[5]),
-                        "read_ms": _int(f[6]), "writes_completed": _int(f[7]),
-                        "sectors_written": _int(f[9]), "write_ms": _int(f[10]),
-                        "io_in_progress": _int(f[11]), "io_ms": _int(f[12]),
-                        "weighted_io_ms": _int(f[13])}
+        row = {"reads_completed": _int(f[3]), "reads_merged": _int(f[4]),
+               "sectors_read": _int(f[5]), "read_ms": _int(f[6]),
+               "writes_completed": _int(f[7]), "writes_merged": _int(f[8]),
+               "sectors_written": _int(f[9]), "write_ms": _int(f[10]),
+               "io_in_progress": _int(f[11]), "io_ms": _int(f[12]),
+               "weighted_io_ms": _int(f[13])}
+        if len(f) >= 18:
+            row.update({"discards_completed": _int(f[14]), "discards_merged": _int(f[15]),
+                        "sectors_discarded": _int(f[16]), "discard_ms": _int(f[17])})
+        if len(f) >= 20:
+            row.update({"flushes_completed": _int(f[18]), "flush_ms": _int(f[19])})
+        result[name] = row
     return result
 
 
@@ -486,6 +595,23 @@ def _cgroups(proc: Path, sys: Path) -> dict[str, Any]:
                     result[key] = _key_values(raw)
                 elif key == "cpu_max":
                     result[key] = raw
+                elif key == "io_stat":
+                    result[key] = raw.splitlines()[:64]
+                    devices = []
+                    for line in raw.splitlines()[:64]:
+                        fields = line.split()
+                        if not fields or not re.fullmatch(r"\d+:\d+", fields[0]):
+                            continue
+                        major, minor = fields[0].split(":", 1)
+                        counters = {}
+                        for item in fields[1:]:
+                            if "=" in item:
+                                counter, value = item.split("=", 1)
+                                if counter in {"rbytes", "wbytes", "rios", "wios", "dbytes", "dios"}:
+                                    counters[counter] = _int(value)
+                        devices.append({"device": fields[0], "major": _int(major),
+                                        "minor": _int(minor), **counters})
+                    result["io_devices"] = devices
                 else:
                     result[key] = raw.splitlines()[:64]
         return result
@@ -579,10 +705,23 @@ def _filesystems(proc: Path = Path("/proc")) -> list[dict[str, Any]]:
             continue
         seen.add(mount)
         try:
-            usage = shutil.disk_usage(mount)
-            result.append({"mount": mount, "device": f[0], "filesystem": f[2], "total_bytes": usage.total,
-                           "used_bytes": usage.used, "free_bytes": usage.free,
-                           "used_percent": round(100 * usage.used / usage.total, 2) if usage.total else 0.0})
+            usage = os.statvfs(mount)
+            block_size = usage.f_frsize or usage.f_bsize
+            total_bytes = usage.f_blocks * block_size
+            free_bytes = usage.f_bfree * block_size
+            available_bytes = usage.f_bavail * block_size
+            used_bytes = max(0, total_bytes - free_bytes)
+            inode_total = usage.f_files
+            inode_free = usage.f_ffree
+            result.append({
+                "mount": mount, "device": f[0], "filesystem": f[2],
+                "total_bytes": total_bytes, "used_bytes": used_bytes,
+                "free_bytes": free_bytes, "available_bytes": available_bytes,
+                "used_percent": round(100 * used_bytes / total_bytes, 2) if total_bytes else 0.0,
+                "inode_total": inode_total, "inode_free": inode_free,
+                "inode_available": usage.f_favail,
+                "inode_used_percent": round(100 * max(0, inode_total - inode_free) / inode_total, 2) if inode_total else None,
+            })
         except OSError:
             continue
         if len(result) >= 48:
@@ -621,7 +760,12 @@ def _disk_rates(before: dict[str, Any], after: dict[str, Any], elapsed: float) -
                         "average_queue_depth": round(max(0, b.get("weighted_io_ms", 0) - a.get("weighted_io_ms", 0)) / max(total_ms, .001), 3),
                         "io_in_progress": b.get("io_in_progress", 0),
                         "read_latency_ms": round(max(0, b.get("read_ms", 0) - a.get("read_ms", 0)) / max(1, max(0, b.get("reads_completed", 0) - a.get("reads_completed", 0))), 2) if b.get("reads_completed", 0) > a.get("reads_completed", 0) else None,
-                        "write_latency_ms": round(max(0, b.get("write_ms", 0) - a.get("write_ms", 0)) / max(1, max(0, b.get("writes_completed", 0) - a.get("writes_completed", 0))), 2) if b.get("writes_completed", 0) > a.get("writes_completed", 0) else None}
+                        "write_latency_ms": round(max(0, b.get("write_ms", 0) - a.get("write_ms", 0)) / max(1, max(0, b.get("writes_completed", 0) - a.get("writes_completed", 0))), 2) if b.get("writes_completed", 0) > a.get("writes_completed", 0) else None,
+                        "discard_bytes_per_second": round(max(0, b.get("sectors_discarded", 0) - a.get("sectors_discarded", 0)) * 512 / max(elapsed, .001), 1),
+                        "discard_operations_per_second": round(max(0, b.get("discards_completed", 0) - a.get("discards_completed", 0)) / max(elapsed, .001), 2),
+                        "flush_operations_per_second": round(max(0, b.get("flushes_completed", 0) - a.get("flushes_completed", 0)) / max(elapsed, .001), 2),
+                        "discard_latency_ms": round(max(0, b.get("discard_ms", 0) - a.get("discard_ms", 0)) / max(1, b.get("discards_completed", 0) - a.get("discards_completed", 0)), 2) if b.get("discards_completed", 0) > a.get("discards_completed", 0) else None,
+                        "flush_latency_ms": round(max(0, b.get("flush_ms", 0) - a.get("flush_ms", 0)) / max(1, b.get("flushes_completed", 0) - a.get("flushes_completed", 0)), 2) if b.get("flushes_completed", 0) > a.get("flushes_completed", 0) else None}
     return result
 
 
@@ -660,17 +804,24 @@ def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/s
     memory["vm_events_delta"] = vm_delta
     memory["page_faults_per_second"] = round(vm_delta["pgfault"] / elapsed, 2)
     memory["major_faults_per_second"] = round(vm_delta["pgmajfault"] / elapsed, 2)
+    memory["direct_reclaim_pages_per_second"] = round(vm_delta["pgscan_direct"] / elapsed, 2)
+    memory["direct_reclaim_reclaimed_pages_per_second"] = round(vm_delta["pgsteal_direct"] / elapsed, 2)
+    memory["kswapd_reclaim_pages_per_second"] = round(vm_delta["pgscan_kswapd"] / elapsed, 2)
     memory["swap_in_bytes_per_second"] = round(vm_delta["pswpin"] * os.sysconf("SC_PAGE_SIZE") / elapsed, 1)
     memory["swap_out_bytes_per_second"] = round(vm_delta["pswpout"] * os.sysconf("SC_PAGE_SIZE") / elapsed, 1)
     net_counter_deltas = {key: max(0, net_counters_b.get(key, 0) - net_counters_a.get(key, 0))
                           for key in set(net_counters_a) | set(net_counters_b)}
     tcp_state_delta = {key: tcp_states_b.get(key, 0) - tcp_states_a.get(key, 0)
                        for key in set(tcp_states_a) | set(tcp_states_b)}
-    net = {"interfaces": _delta_map(net_a, net_b, elapsed), "counters": net_counters_b,
-           "counter_deltas": net_counter_deltas, "tcp_states": tcp_states_b,
-           "tcp_state_delta": tcp_state_delta}
+    net = {"interfaces": _delta_map(net_a, net_b, elapsed),
+           "interface_metadata": read_network_metadata(sys),
+           "counters": net_counters_b, "counter_deltas": net_counter_deltas,
+           "tcp_states": tcp_states_b, "tcp_state_delta": tcp_state_delta}
     disk = {"devices": _disk_rates(disk_a, disk_b, elapsed), "filesystems": _filesystems(proc),
             "pressure": io_pressure}
+    platform_telemetry = read_platform_telemetry(sys)
+    cpu["frequency"] = platform_telemetry["cpu_frequency"]
+    cpu["thermal"] = platform_telemetry["thermal"]
     process_rates = _process_rates(proc_a, proc_b, elapsed)
     retained = max(1, min(process_limit, 10000))
     selected = _select_processes(process_rates, retained)

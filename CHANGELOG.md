@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0
+
+- Extend diskstats parsing with discard and flush rates/latencies and add a dedicated per-device inspection command.
+- Add sysfs interface link properties and a separate interface-inspection command without collecting MAC addresses.
+- Add filesystem inode capacity, CPU user/system/iowait/steal breakdown, optional CPU frequency and thermal-zone telemetry.
+- Parse cgroup v2 io.stat device counters and report cross-snapshot cgroup I/O activity.
+- Calculate direct-reclaim and kswapd scan rates; add CPU-steal, direct-reclaim, inode-exhaustion and elevated thermal-zone findings.
+- Add scheduler-wait process sorting, richer terminal reports and finite-value CLI validation.
+- Expand fixture-based collector, investigation and CLI regression coverage.
+
 ## 0.4.0
 
 - Preserve CPU, process-I/O and resident-memory leaders in bounded snapshots so I/O-heavy processes remain visible to `processes --sort io`.

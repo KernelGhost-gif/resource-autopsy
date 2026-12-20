@@ -144,6 +144,18 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
             [f"Total CPU busy time: {cpu_pct:.1f}%.", f"Runnable queue: {runq:g}."] ,
             hypotheses=["Check per-core imbalance, interrupt load, and workload latency before attributing the slowdown to CPU saturation."], confidence="medium"))
 
+    steal_pct = _number(cpu.get("steal_percent"))
+    if steal_pct >= 5:
+        findings.append(_finding(
+            "cpu-steal-time", "high" if steal_pct >= 15 else "medium",
+            "CPU time is being taken by the hypervisor",
+            "The guest's virtual CPUs reported measurable steal time. This can reduce guest execution capacity even when the guest run queue is modest.",
+            [f"CPU steal time: {steal_pct:.2f}% of aggregate CPU ticks."],
+            hypotheses=["On a virtual machine, compare host contention, instance family, noisy-neighbor activity and provider CPU-credit or quota telemetry."],
+            confidence="medium",
+            inferences=["The guest did not receive all requested CPU execution time during this sample."],
+        ))
+
     mem_pct = _number(mem.get("used_percent"))
     mem_psi = _psi(snapshot, "memory")
     mem_full = _psi(snapshot, "memory", "full")
@@ -169,6 +181,19 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
             ["Concurrent swap traffic and memory pressure are consistent with reclaim/paging stalls."],
             ["A large or rapidly changing working set may be exceeding RAM."], "high",
             ["Active paging is likely contributing to the observed memory stalls."]))
+    direct_reclaim = _number(mem.get("direct_reclaim_pages_per_second"))
+    if direct_reclaim >= 100 and (_psi(snapshot, "memory") >= 2 or _number(mem.get("major_faults_per_second")) >= 1):
+        findings.append(_finding(
+            "memory-direct-reclaim", "medium", "Direct memory reclaim is active",
+            "The kernel scanned pages in the allocating task's direct-reclaim path while memory pressure or major faults were also observed.",
+            [f"Direct-reclaim scan rate: {direct_reclaim:.1f} pages/s.",
+             f"Direct-reclaim reclaimed rate: {_number(mem.get('direct_reclaim_reclaimed_pages_per_second')):.1f} pages/s.",
+             f"Major page faults: {_number(mem.get('major_faults_per_second')):.1f}/s.",
+             f"Memory PSI some avg10: {_psi(snapshot, 'memory'):.2f}%."],
+            hypotheses=["Check working-set size, cgroup memory limits, allocation patterns and reclaimable page-cache pressure."],
+            confidence="medium",
+        ))
+
     vm = mem.get("vm_events_delta", {})
     oom = _number(vm.get("oom_kill"))
     current_memory_events = cgroup.get("memory_events", {})
@@ -236,12 +261,62 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
             ["PSI and/or device utilization indicate storage-side waiting; busy time alone is not proof of slow media."],
             ["Queue depth, synchronous I/O, a saturated device, or a network-backed filesystem may be responsible."], "medium",
             ["I/O waiting is a likely contributor to task delay during this sample."]))
+    inode_fs = [x for x in disk.get("filesystems", [])
+                 if x.get("inode_used_percent") is not None and _number(x.get("inode_used_percent")) >= 90]
+    if inode_fs:
+        inode_fs.sort(key=lambda x: _number(x.get("inode_used_percent")), reverse=True)
+        findings.append(_finding(
+            "filesystem-inode-exhaustion", "high" if _number(inode_fs[0].get("inode_used_percent")) >= 98 else "medium",
+            "Filesystem inode capacity is running low",
+            "A filesystem has consumed most of its available inodes. File creation can fail even when free disk space remains.",
+            [f"{x.get('mount')}: {x.get('inode_used_percent')}% inodes used "
+             f"({x.get('inode_available', 0)} available of {x.get('inode_total', 0)})." for x in inode_fs[:5]],
+            hypotheses=["Inspect small-file populations, mail queues, caches, container overlay layers and application temporary directories."],
+            confidence="high",
+        ))
+
     full_fs = [x for x in disk.get("filesystems", []) if _number(x.get("used_percent")) >= 92]
     if full_fs:
         findings.append(_finding("filesystem-capacity", "high", "Filesystem nearly full",
             "At least one mounted filesystem has less than roughly eight percent free space.",
             [f"{x.get('mount')}: {x.get('used_percent')}% used ({x.get('free_bytes', 0)} bytes free)." for x in full_fs[:5]],
             hypotheses=["Low free space can trigger allocation failures and amplify write amplification; it is not by itself proof of current I/O latency."], confidence="high"))
+
+    thermal = cpu.get("thermal", {})
+    thermal_max = _number(thermal.get("maximum_celsius"), -1)
+    if thermal_max >= 85:
+        findings.append(_finding(
+            "thermal-temperature-elevated", "medium", "Thermal sensor reports elevated temperature",
+            "At least one exposed thermal zone is reporting a high temperature. Zone labels and trip points are platform-specific, so this is not by itself proof of CPU throttling.",
+            [f"Maximum exposed thermal-zone temperature: {thermal_max:.1f} °C."] +
+            [f"{zone.get('zone')} ({zone.get('type')}): {zone.get('celsius')} °C."
+             for zone in thermal.get("zones", []) if _number(zone.get("celsius")) >= 85][:5],
+            hypotheses=["Check the sensor's hardware meaning, cooling path, fan control, workload and CPU frequency telemetry before diagnosing thermal throttling."],
+            confidence="medium",
+        ))
+
+    cgroup_io = cgroup.get("io_devices", [])
+    previous_cgroup_io = {x.get("device"): x for x in
+                          (previous or {}).get("cgroups", {}).get("io_devices", [])}
+    cgroup_io_activity = []
+    for item in cgroup_io:
+        prior = previous_cgroup_io.get(item.get("device"))
+        if not prior:
+            continue
+        read_delta = max(0, _number(item.get("rbytes")) - _number(prior.get("rbytes")))
+        write_delta = max(0, _number(item.get("wbytes")) - _number(prior.get("wbytes")))
+        if read_delta + write_delta >= 10 * 1024 * 1024:
+            cgroup_io_activity.append(
+                f"Cgroup device {item.get('device')}: read {read_delta:.0f} bytes, write {write_delta:.0f} bytes between snapshots."
+            )
+    if cgroup_io_activity and (io_psi >= 5 or max_busy >= 80):
+        findings.append(_finding(
+            "cgroup-io-activity", "info", "Observed cgroup is performing substantial block I/O",
+            "The current cgroup's cumulative io.stat counters increased substantially. This is scoped to the observed cgroup and does not identify an individual process.",
+            cgroup_io_activity[:8],
+            hypotheses=["Compare this cgroup's I/O with sibling cgroups and the underlying device queue to locate the workload responsible."],
+            confidence="medium",
+        ))
 
     ctx = _number(cpu.get("context_switches_per_second"))
     if ctx >= 50000 and runq >= max(2, cores):

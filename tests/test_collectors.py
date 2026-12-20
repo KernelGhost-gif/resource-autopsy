@@ -4,7 +4,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from resource_autopsy.collectors import (_cpu_rate, _process_rates, _select_processes, parse_psi,
-    read_cpu_stat, read_meminfo, read_netdev, read_processes, read_process_counters, collect_snapshot, read_process_socket_owners)
+    read_cpu_stat, read_meminfo, read_netdev, read_diskstats, _disk_rates,
+    read_network_metadata, read_platform_telemetry, _filesystems,
+    read_processes, read_process_counters, collect_snapshot, read_process_socket_owners)
 
 
 class CollectorParsingTests(unittest.TestCase):
@@ -29,6 +31,15 @@ class CollectorParsingTests(unittest.TestCase):
         self.assertEqual(result["run_queue"], 3)
         self.assertEqual(result["blocked_processes"], 2)
 
+    def test_cpu_rate_decomposes_steal_and_iowait(self):
+        before = {"counters": {"user": 10, "nice": 0, "system": 10, "idle": 70, "iowait": 0, "steal": 0}}
+        after = {"counters": {"user": 20, "nice": 0, "system": 20, "idle": 130, "iowait": 10, "steal": 10}}
+        result = _cpu_rate(before, after, 1)
+        self.assertAlmostEqual(result["steal_percent"], 10.0)
+        self.assertAlmostEqual(result["iowait_percent"], 10.0)
+        self.assertAlmostEqual(result["user_percent"], 10.0)
+        self.assertAlmostEqual(result["system_percent"], 10.0)
+
     def test_meminfo_converts_kib_and_calculates_used(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -46,6 +57,75 @@ class CollectorParsingTests(unittest.TestCase):
             data = read_netdev(Path(tmp))
         self.assertEqual(data["eth0"]["rx_bytes"], 100)
         self.assertEqual(data["eth0"]["tx_drops"], 2)
+
+    def test_diskstats_extended_discard_and_flush_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "diskstats").write_text(
+                "8 0 sda 10 2 100 20 30 4 200 40 1 60 90 5 1 50 10 3 15\n"
+            )
+            rows = read_diskstats(root)
+        self.assertEqual(rows["sda"]["discards_completed"], 5)
+        self.assertEqual(rows["sda"]["sectors_discarded"], 50)
+        self.assertEqual(rows["sda"]["flushes_completed"], 3)
+        rates = _disk_rates(
+            {"sda": {"sectors_discarded": 10, "discards_completed": 1, "discard_ms": 2,
+                     "flushes_completed": 1, "flush_ms": 2, "reads_completed": 0, "writes_completed": 0}},
+            {"sda": {"sectors_discarded": 50, "discards_completed": 5, "discard_ms": 10,
+                     "flushes_completed": 3, "flush_ms": 8, "reads_completed": 0, "writes_completed": 0}},
+            2,
+        )
+        self.assertEqual(rates["sda"]["discard_bytes_per_second"], 10240.0)
+        self.assertEqual(rates["sda"]["discard_latency_ms"], 2.0)
+        self.assertEqual(rates["sda"]["flush_latency_ms"], 3.0)
+
+    def test_filesystem_inode_capacity_is_reported(self):
+        class Stat:
+            f_frsize = 4096
+            f_bsize = 4096
+            f_blocks = 100
+            f_bfree = 25
+            f_bavail = 20
+            f_files = 1000
+            f_ffree = 100
+            f_favail = 80
+        with patch("resource_autopsy.collectors._read", return_value="/dev/root / ext4 rw 0 0\n"):
+            with patch("resource_autopsy.collectors.os.statvfs", return_value=Stat()):
+                rows = _filesystems(Path("/proc"))
+        self.assertEqual(rows[0]["total_bytes"], 409600)
+        self.assertEqual(rows[0]["used_percent"], 75.0)
+        self.assertEqual(rows[0]["inode_used_percent"], 90.0)
+        self.assertEqual(rows[0]["inode_available"], 80)
+
+    def test_sysfs_network_metadata_and_platform_telemetry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            iface = root / "class" / "net" / "eth0"
+            iface.mkdir(parents=True)
+            (iface / "speed").write_text("1000\n")
+            (iface / "duplex").write_text("full\n")
+            (iface / "operstate").write_text("up\n")
+            (iface / "mtu").write_text("1500\n")
+            cpufreq = root / "devices" / "system" / "cpu" / "cpu0" / "cpufreq"
+            cpufreq.mkdir(parents=True)
+            (cpufreq / "scaling_cur_freq").write_text("2400000\n")
+            (cpufreq / "scaling_min_freq").write_text("800000\n")
+            (cpufreq / "scaling_max_freq").write_text("3200000\n")
+            (cpufreq / "scaling_governor").write_text("schedutil\n")
+            zone = root / "class" / "thermal" / "thermal_zone0"
+            zone.mkdir(parents=True)
+            (zone / "type").write_text("x86_pkg_temp\n")
+            (zone / "temp").write_text("87000\n")
+            (zone / "trip_point_0_temp").write_text("100000\n")
+            (zone / "trip_point_0_type").write_text("critical\n")
+            links = read_network_metadata(root)
+            platform_data = read_platform_telemetry(root)
+        self.assertEqual(links["eth0"]["speed_mbps"], 1000)
+        self.assertEqual(links["eth0"]["operstate"], "up")
+        self.assertEqual(links["eth0"]["mtu"], 1500)
+        self.assertEqual(platform_data["cpu_frequency"]["average_current_mhz"], 2400.0)
+        self.assertEqual(platform_data["thermal"]["maximum_celsius"], 87.0)
+        self.assertEqual(platform_data["thermal"]["zones"][0]["trip_points"][0]["type"], "critical")
 
     def test_process_disappearance_is_not_attributed(self):
         before = [{"pid": 10, "starttime_ticks": 1, "utime_ticks": 100, "stime_ticks": 10, "read_bytes": 500, "write_bytes": 900, "rss_bytes": 10}]
@@ -149,6 +229,29 @@ class CollectorParsingTests(unittest.TestCase):
         self.assertFalse(attribution["traffic_bytes_available"])
         self.assertEqual(attribution["owners"][0]["tcp"], 1)
         self.assertEqual(processes[0]["network_sockets"]["tcp"], 1)
+
+    def test_cgroup_v2_io_stat_is_parsed_per_device(self):
+        from resource_autopsy.collectors import _cgroups
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            proc = base / "proc"
+            sysroot = base / "sys"
+            (proc / "self").mkdir(parents=True)
+            (proc / "self" / "cgroup").write_text("0::/docker/app\n")
+            mount = sysroot / "fs" / "cgroup"
+            target = mount / "docker" / "app"
+            target.mkdir(parents=True)
+            (proc / "self" / "mountinfo").write_text(
+                f"30 20 0:30 / {mount} rw,nosuid - cgroup2 cgroup rw\n"
+            )
+            (target / "io.stat").write_text(
+                "8:0 rbytes=1000 wbytes=2000 rios=3 wios=4 dbytes=500 dios=1\n"
+            )
+            result = _cgroups(proc, sysroot)
+        self.assertEqual(result["io_devices"][0]["device"], "8:0")
+        self.assertEqual(result["io_devices"][0]["rbytes"], 1000)
+        self.assertEqual(result["io_devices"][0]["dios"], 1)
+        self.assertTrue(result["io_stat"][0].startswith("8:0"))
 
     def test_cgroup_v1_memory_cpu_and_blkio_controllers(self):
         from resource_autopsy.collectors import _cgroups
