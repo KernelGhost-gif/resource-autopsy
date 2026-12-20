@@ -2,7 +2,7 @@
 
 **Find evidence for why a Linux machine is slow.** Resource Autopsy samples Linux kernel interfaces, correlates resource pressure, retains history and emits investigations that explicitly distinguish measured facts from correlations and hypotheses.
 
-> Status: early, usable implementation (`0.5.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
+> Status: early, usable implementation (`0.6.0`). It is a diagnostics aid, not a causal profiler or a replacement for workload-specific tracing.
 
 ## What it measures
 
@@ -59,6 +59,15 @@ autopsy processes --sort io
 # Inspect pressure stall information
 autopsy pressure
 
+# Inspect extended CPU, network, memory, storage and kernel telemetry
+autopsy extended --json
+
+# Inspect history database size and retention
+autopsy history
+
+# Verify SQLite integrity and decode every stored snapshot
+autopsy verify
+
 # Inspect block-device rates, queueing, latency, discard and flush counters
 autopsy devices --limit 10
 
@@ -88,13 +97,13 @@ autopsy import history.jsonl
 autopsy --db ./incident.sqlite3 monitor --interval 1 --duration 60
 ```
 
-The default database is `${XDG_STATE_HOME:-~/.local/state}/resource-autopsy/history.sqlite3`. Retention defaults to 14 days and monitor defaults to 100,000 records maximum. Use a separate database for incident captures. JSONL import validates the schema version and applies file/line size bounds; only import files you trust.
+The default database is `${XDG_STATE_HOME:-~/.local/state}/resource-autopsy/history.sqlite3`. Retention defaults to 14 days and monitor defaults to 100,000 records maximum. Use a separate database for incident captures. JSONL import validates the complete stream before inserting records, rejects non-finite values and applies file, line and decoded-snapshot size limits; only import files you trust. `autopsy history` reports database/WAL/SHM sizes and `autopsy verify` runs SQLite quick_check plus a decode pass over retained snapshots.
 
 ## How investigations work
 
 The collector reads counters twice over a short configurable sampling window. Rates are computed from counter deltas, not guessed from cumulative counters. `monitor` persists compressed timestamped samples in SQLite. `compare` describes changes between recorded points; `baseline` stores median values to reduce sensitivity to outliers.
 
-The rule engine looks for patterns such as high CPU utilization together with a queued run queue or CPU PSI, guest CPU steal time, per-process scheduler run-queue wait deltas from `/proc/PID/schedstat`, memory PSI stalls and direct reclaim, simultaneous swap traffic and memory pressure, OOM counter increments, I/O PSI/device busy time with per-process I/O attribution candidates, filesystem byte and inode capacity pressure, elevated thermal-zone readings, high context-switch activity with runnable work, cgroup CPU throttling, cgroup memory limits, cgroup block-I/O deltas and growing process RSS across repeated samples. With at least eight observations over 30 seconds, it also reports strong Pearson co-movement between selected resource signals. These temporal correlations are descriptive only: they do not establish direction or causality.
+The rule engine looks for patterns such as high CPU utilization together with a queued run queue or CPU PSI, guest CPU steal time, per-core imbalance, IRQ concentration, network softnet drops/time-squeeze, TCP listener overflow and socket queue growth, per-process scheduler run-queue wait deltas from `/proc/PID/schedstat`, memory PSI stalls and direct reclaim, dirty/writeback pressure, slab dominance, hugepage pool exhaustion, system file-handle and task-count limits, cgroup pids limits, simultaneous swap traffic and memory pressure, OOM counter increments, I/O PSI/device busy time with per-process I/O attribution candidates, filesystem byte and inode capacity pressure, elevated thermal-zone readings, high context-switch activity with runnable work, cgroup CPU throttling, cgroup memory limits, cgroup block-I/O deltas and growing process RSS across repeated samples. With at least eight observations over 30 seconds, it also reports strong Pearson co-movement between selected resource signals. These temporal correlations are descriptive only: they do not establish direction or causality.
 
 Each finding includes:
 
@@ -135,6 +144,22 @@ Tracing qualifications:
 - Lock measurements cover the available mutex/rwsem slow paths. They do not include uncontended fast paths, all spinlocks, or every kernel lock implementation.
 - BPF maps are bounded and the command stops after its requested interval. Tracing can still add overhead and should be used for focused windows rather than left running continuously.
 - eBPF compilation and attach depend on the running kernel, architecture, BCC build, symbols, headers, security policy and capabilities. CI validates plan resolution and aggregation logic, but does not load privileged probes on its hosted runners.
+
+## Extended kernel telemetry
+
+Resource Autopsy 0.6 adds more than 120 structured telemetry points covering
+CPU topology, IRQ/softirq distribution, softnet backlog counters, TCP socket
+queues, protocol counters, network sysctls, hugepages, THP, KSM, slab caches,
+NUMA and buddy allocator data, block queue properties, mount flags, kernel
+resource ceilings and additional cgroup controls. The inventory is exposed at
+`snapshot.extended`; use `autopsy extended` for a summary and
+`autopsy extended --json` for the full data structure. The full field-by-field
+reference is in [Extended telemetry reference](docs/EXTENDED_TELEMETRY.md).
+
+These fields are optional and platform-dependent. Cumulative counters must be
+compared across snapshots before treating them as rates or new events. Extended
+telemetry does not capture socket addresses, MAC addresses, hardware serial
+numbers or sibling-container internals.
 
 ## Privileges and limitations
 

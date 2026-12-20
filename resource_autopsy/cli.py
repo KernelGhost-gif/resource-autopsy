@@ -42,7 +42,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks = []
     for name, path in (("procfs", proc / "stat"), ("memory metrics", proc / "meminfo"),
                        ("process metrics", proc / "self" / "stat"), ("disk metrics", proc / "diskstats"),
-                       ("network metrics", proc / "net" / "dev")):
+                       ("network metrics", proc / "net" / "dev"),
+                       ("interrupt counters", proc / "interrupts"),
+                       ("softirq counters", proc / "softirqs"),
+                       ("network backlog counters", proc / "net" / "softnet_stat"),
+                       ("socket memory counters", proc / "net" / "sockstat"),
+                       ("kernel slab metrics", proc / "slabinfo"),
+                       ("allocator fragmentation metrics", proc / "buddyinfo")):
         checks.append({"name": name, "status": "ok" if os.access(path, os.R_OK) else "unavailable", "path": str(path)})
     for resource in ("cpu", "memory", "io"):
         path = proc / "pressure" / resource
@@ -255,6 +261,43 @@ def _number_for_cli(value: Any) -> float:
         return 0.0
 
 
+def cmd_extended(args: argparse.Namespace) -> int:
+    store = _store(args)
+    sample, _, _ = _latest_context(store, args.sample_interval, args.process_limit)
+    data = sample.get("extended", {})
+    if args.json:
+        print(_json(data))
+        return 0
+    cpu = data.get("cpu", {})
+    network = data.get("network", {})
+    memory = data.get("memory", {})
+    storage = data.get("storage", {})
+    system = data.get("system", {})
+    topology = cpu.get("topology", {})
+    interrupts = cpu.get("interrupts", {})
+    softnet = network.get("softnet", {}).get("totals", {})
+    tcp = network.get("tcp_queues", {})
+    huge = memory.get("hugepages", {})
+    limits = system.get("limits", {})
+    print("RESOURCE AUTOPSY — EXTENDED KERNEL INVENTORY")
+    print(f"CPU topology: {topology.get('online_count', 0)} online / {topology.get('possible_count', 0)} possible; "
+          f"{topology.get('physical_core_count', 'n/a')} physical cores")
+    print(f"Interrupts: {interrupts.get('total', 0)} cumulative; "
+          f"top sources={', '.join(x.get('irq', '') for x in interrupts.get('top', [])[:5]) or 'unavailable'}")
+    print(f"SoftIRQs: {cpu.get('softirq_total', 0)} cumulative; "
+          f"softnet drops={softnet.get('dropped', 0)}; time_squeeze={softnet.get('time_squeeze', 0)}")
+    print(f"TCP sockets: {tcp.get('socket_count', 0)}; queued TX={tcp.get('tx_queue_bytes', 0)} B; "
+          f"queued RX={tcp.get('rx_queue_bytes', 0)} B")
+    print(f"Memory: slab(active)={memory.get('slab_total_active_bytes', 0)} B; "
+          f"dirty+writeback={memory.get('dirty_writeback_bytes', 0)} B")
+    print(f"Hugepages: {huge.get('free', 0)} free / {huge.get('total', 0)} total")
+    print(f"Storage: {len(storage.get('devices', {}))} block devices; {len(storage.get('mounts', []))} mounts")
+    print(f"Kernel limits: pid_max={limits.get('pid_max', 'n/a')}; "
+          f"threads_max={limits.get('threads_max', 'n/a')}; file_max={limits.get('file_max', 'n/a')}")
+    print("Full structured inventory: use 'autopsy extended --json'.")
+    return 0
+
+
 def cmd_pressure(args: argparse.Namespace) -> int:
     store = _store(args)
     sample, _, _ = _latest_context(store, args.sample_interval, args.process_limit)
@@ -323,6 +366,34 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_history(args: argparse.Namespace) -> int:
+    stats = _store(args).stats()
+    if args.json:
+        print(_json(stats))
+    else:
+        print("RESOURCE AUTOPSY HISTORY")
+        print(f"Database: {stats['path']}")
+        print(f"Snapshots: {stats['snapshots']}")
+        print(f"Oldest timestamp: {stats['oldest_timestamp']}")
+        print(f"Newest timestamp: {stats['newest_timestamp']}")
+        print(f"Database: {stats['database_bytes']} bytes; WAL: {stats['wal_bytes']} bytes; SHM: {stats['shm_bytes']} bytes")
+        print(f"Retention: {stats['retention_days']} days; cap: {stats['max_snapshots']} snapshots")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    result = _store(args).verify()
+    if args.json:
+        print(_json(result))
+    else:
+        print(f"History verification: {result['status'].upper()}")
+        print(f"SQLite quick_check: {result['sqlite_check']}")
+        print(f"Snapshot rows checked: {result['rows_checked']}")
+        for row in result["corrupt_rows"]:
+            print(f"  Corrupt row {row['id']}: {row['error']}")
+    return 0 if result["status"] == "ok" else 1
+
+
 def cmd_export(args: argparse.Namespace) -> int:
     store = _store(args)
     count = store.export_jsonl(args.output, time.time() - args.since if args.since else None)
@@ -386,6 +457,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--process-limit", type=int, default=200); p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_interfaces)
 
+    p = sub.add_parser("extended", help="Show extended CPU, memory, network, storage and kernel telemetry")
+    p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
+    p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_extended)
+
     p = sub.add_parser("pressure", help="Show CPU, memory and I/O PSI stall data")
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
     p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_pressure)
@@ -402,6 +477,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--format", choices=("text", "json", "html"), default="html"); p.add_argument("--output")
     p.add_argument("--sample-interval", type=float, default=.15); p.add_argument("--process-limit", type=int, default=200)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("history", help="Show history database size, retention and record counts")
+    p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_history)
+
+    p = sub.add_parser("verify", help="Check SQLite integrity and decode every stored snapshot")
+    p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_verify)
 
     p = sub.add_parser("export", help="Export recorded history as JSON Lines")
     p.add_argument("output"); p.add_argument("--since", type=_duration, default=0); p.set_defaults(func=cmd_export)

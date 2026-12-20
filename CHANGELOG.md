@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+- Add 120 documented extended telemetry points spanning CPU topology, IRQ/softirq, softnet, socket queues, protocol counters, kernel sysctls, hugepages, THP, KSM, NUMA, slab, buddy allocator, block queue geometry, mount flags, kernel limits and cgroup controls.
+- Add the `autopsy extended` structured inventory command and expand doctor checks for interrupt, softirq, softnet, slab and buddy interfaces.
+- Add ten conservative investigation paths for receive backlog loss/budget exhaustion, TCP queue/listen overflow, per-core and IRQ imbalance, dirty/writeback pressure, slab dominance, empty hugepage pools, system handle/task ceilings and cgroup pids limits.
+- Add historical report trends for softnet drops, TCP transmit queues and dirty/writeback memory.
+- Harden history writes and imports against invalid schemas, non-finite timestamps, oversized decoded snapshots and partial imports after a malformed trailing record.
+- Add database integrity verification and history/WAL/SHM size reporting via `autopsy verify` and `autopsy history`.
+- Add 37 regression tests across extended parsers, investigation rules, history integrity and new CLI workflows.
+
 ## 0.5.0
 
 - Fix sysfs thermal trip-point type lookup so critical/hot trip metadata is retained alongside temperatures.

@@ -130,6 +130,87 @@ class InvestigationTests(unittest.TestCase):
         finding = next(x for x in investigate(current, previous) if x["code"] == "cgroup-io-activity")
         self.assertIn("8:0", finding["evidence"]["measured_facts"][0])
 
+    def test_softnet_drop_counter_delta_produces_network_finding(self):
+        previous = sample(ts=100)
+        previous["extended"] = {"network": {"softnet": {"totals": {"dropped": 10, "time_squeeze": 0}}}}
+        current = sample(ts=105)
+        current["extended"] = {"network": {"softnet": {"totals": {"dropped": 25, "time_squeeze": 5}}}}
+        finding = next(x for x in investigate(current, previous) if x["code"] == "network-softnet-drops")
+        self.assertIn("15", finding["evidence"]["measured_facts"][0])
+
+    def test_tcp_listen_overflows_are_reported_as_kernel_counter_deltas(self):
+        previous = sample(ts=10)
+        previous["extended"] = {"network": {"protocol_counters": {"TcpExt.ListenOverflows": 5}}}
+        current = sample(ts=20)
+        current["extended"] = {"network": {"protocol_counters": {"TcpExt.ListenOverflows": 20}}}
+        finding = next(x for x in investigate(current, previous) if x["code"] == "network-tcpext-listenoverflows")
+        self.assertIn("15", finding["evidence"]["measured_facts"][0])
+
+    def test_tcp_send_queue_finding_requires_material_queue_bytes(self):
+        current = sample()
+        current["extended"] = {"network": {"tcp_queues": {
+            "tx_queue_bytes": 5 * 1024 * 1024, "rx_queue_bytes": 0,
+            "queued_socket_count": 3}}}
+        finding = next(x for x in investigate(current) if x["code"] == "network-tcp-send-queues")
+        self.assertIn("5242880", finding["evidence"]["measured_facts"][0])
+        quiet = sample()
+        quiet["extended"] = {"network": {"tcp_queues": {"tx_queue_bytes": 1024}}}
+        self.assertNotIn("network-tcp-send-queues", {x["code"] for x in investigate(quiet)})
+
+    def test_per_core_cpu_imbalance_is_not_hidden_by_aggregate(self):
+        current = sample(cpu=55)
+        current["cpu"]["per_core_percent"] = {"cpu0": 97.0, "cpu1": 20.0, "cpu2": 35.0}
+        current["extended"] = {"cpu": {"topology": {"online_count": 3}}}
+        finding = next(x for x in investigate(current) if x["code"] == "cpu-per-core-imbalance")
+        self.assertIn("20.0%–97.0%", finding["evidence"]["measured_facts"][0])
+
+    def test_dirty_writeback_requires_concurrent_io_pressure(self):
+        current = sample(io_psi=4)
+        current["memory"]["MemTotal"] = 8 * 1024 * 1024 * 1024
+        current["extended"] = {"memory": {
+            "dirty_writeback_bytes": 600 * 1024 * 1024,
+            "writeback_bytes": 200 * 1024 * 1024}}
+        finding = next(x for x in investigate(current) if x["code"] == "memory-dirty-writeback")
+        self.assertIn("600.0 MiB", finding["evidence"]["measured_facts"][0])
+        quiet = sample(io_psi=0)
+        quiet["memory"]["MemTotal"] = 8 * 1024 * 1024 * 1024
+        quiet["extended"] = {"memory": {"dirty_writeback_bytes": 600 * 1024 * 1024}}
+        self.assertNotIn("memory-dirty-writeback", {x["code"] for x in investigate(quiet)})
+
+    def test_kernel_slab_dominance_is_reported_separately_from_process_rss(self):
+        current = sample()
+        current["memory"]["MemTotal"] = 8 * 1024 * 1024 * 1024
+        current["extended"] = {"memory": {"slab_total_active_bytes": 3 * 1024 * 1024 * 1024}}
+        finding = next(x for x in investigate(current) if x["code"] == "memory-slab-dominance")
+        self.assertEqual(finding["severity"], "medium")
+        self.assertIn("37.5%", finding["evidence"]["measured_facts"][1])
+
+    def test_empty_hugepage_pool_is_informational_not_a_host_failure(self):
+        current = sample()
+        current["extended"] = {"memory": {"hugepages": {"total": 4, "free": 0, "size_kb": 2048}}}
+        finding = next(x for x in investigate(current) if x["code"] == "memory-hugepage-pool-empty")
+        self.assertEqual(finding["severity"], "info")
+
+    def test_file_handle_capacity_uses_allocated_not_unused_file_nr_field(self):
+        current = sample()
+        current["extended"] = {"system": {"limits": {"file_nr": [90, 0, 100], "file_max": 100}}}
+        finding = next(x for x in investigate(current) if x["code"] == "system-file-descriptor-capacity")
+        self.assertIn("90.0%", finding["evidence"]["measured_facts"][0])
+
+    def test_global_task_capacity_uses_loadavg_task_count(self):
+        current = sample()
+        current["extended"] = {"system": {
+            "limits": {"threads_max": 1000},
+            "loadavg": {"total_entities": 900}}}
+        finding = next(x for x in investigate(current) if x["code"] == "system-thread-capacity")
+        self.assertIn("90.0%", finding["evidence"]["measured_facts"][0])
+
+    def test_cgroup_pids_limit_reads_extended_current_cgroup_controls(self):
+        current = sample()
+        current["extended"] = {"cgroups": {"pids_current": 90, "pids_max": "100"}}
+        finding = next(x for x in investigate(current) if x["code"] == "cgroup-pids-limit")
+        self.assertIn("90.0%", finding["evidence"]["measured_facts"][2])
+
     def test_network_drop_finding_uses_measured_interface_delta(self):
         current = sample()
         current["network"]["interfaces"] = {"eth0": {"rx_drops_delta": 3, "tx_drops_delta": 0,

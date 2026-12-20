@@ -125,6 +125,8 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
     disk = snapshot.get("disk", {})
     net = snapshot.get("network", {})
     cgroup = snapshot.get("cgroups", {})
+    extended = snapshot.get("extended", {})
+    old_extended = (previous or {}).get("extended", {})
     cpu_pct = _number(cpu.get("utilization_percent"), -1)
     cpu_psi = _psi(snapshot, "cpu")
     cores = max(1, _number(snapshot.get("host", {}).get("cpu_count"), 1))
@@ -316,6 +318,166 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
             cgroup_io_activity[:8],
             hypotheses=["Compare this cgroup's I/O with sibling cgroups and the underlying device queue to locate the workload responsible."],
             confidence="medium",
+        ))
+
+    # Extended scheduler, interrupt and network-stack evidence.
+    softnet = extended.get("network", {}).get("softnet", {})
+    old_softnet = old_extended.get("network", {}).get("softnet", {})
+    softnet_now = softnet.get("totals", {})
+    softnet_old = old_softnet.get("totals", {})
+    softnet_drops = max(0, _number(softnet_now.get("dropped")) - _number(softnet_old.get("dropped"))) if previous else 0
+    softnet_squeezes = max(0, _number(softnet_now.get("time_squeeze")) - _number(softnet_old.get("time_squeeze"))) if previous else 0
+    if softnet_drops >= 10:
+        findings.append(_finding(
+            "network-softnet-drops", "high", "Kernel network receive backlog dropped packets",
+            "Per-CPU softnet_stat drop counters increased during the comparison interval. These drops occur in the host receive-processing path and do not identify a remote network fault.",
+            [f"softnet_stat dropped delta: {softnet_drops:g}.",
+             f"softnet time_squeeze delta: {softnet_squeezes:g}.",
+             f"Configured netdev_max_backlog: {extended.get('network', {}).get('sysctls', {}).get('netdev_max_backlog', 'unavailable')}."],
+            hypotheses=["Inspect CPU saturation, IRQ affinity, receive queue distribution, RPS/RFS configuration and NIC ring statistics."],
+            confidence="high",
+        ))
+    elif softnet_squeezes >= 100:
+        findings.append(_finding(
+            "network-softnet-budget", "medium", "Network receive processing is exhausting its per-cycle budget",
+            "The kernel softnet time_squeeze counter increased substantially. This indicates receive work was deferred, not necessarily packet loss.",
+            [f"softnet time_squeeze delta: {softnet_squeezes:g}."],
+            hypotheses=["Inspect softirq scheduling, CPU contention, IRQ distribution and receive packet rates."],
+            confidence="medium",
+        ))
+
+    old_tcp = old_extended.get("network", {}).get("protocol_counters", {})
+    new_tcp = extended.get("network", {}).get("protocol_counters", {})
+    for metric, label in (("TcpExt.ListenOverflows", "listen overflows"),
+                          ("TcpExt.ListenDrops", "listen drops"),
+                          ("TcpExt.RcvbufErrors", "receive-buffer errors"),
+                          ("Udp.RcvbufErrors", "UDP receive-buffer errors"),
+                          ("Udp.InErrors", "UDP input errors")):
+        delta = max(0, _number(new_tcp.get(metric)) - _number(old_tcp.get(metric))) if previous else 0
+        if delta >= 10:
+            findings.append(_finding(
+                "network-" + metric.lower().replace(".", "-"),
+                "medium", f"Network stack recorded {label}",
+                "A protocol counter increased between snapshots. This is a kernel-side symptom; its upstream cause is not identified by this counter alone.",
+                [f"{metric} delta: {delta:g}."],
+                hypotheses=["Correlate with application accept/read rates, socket buffers, interface drops, CPU scheduling and peer behavior."],
+                confidence="medium",
+            ))
+
+    tcp_queues = extended.get("network", {}).get("tcp_queues", {})
+    if _number(tcp_queues.get("tx_queue_bytes")) >= 4 * 1024 * 1024:
+        findings.append(_finding(
+            "network-tcp-send-queues", "medium", "TCP send queues contain substantial queued data",
+            "The visible TCP socket table reports a sizeable amount of data queued for transmission. This may indicate slow peers, congestion or application send bursts.",
+            [f"Aggregate TCP transmit queue: {_number(tcp_queues.get('tx_queue_bytes')):.0f} bytes.",
+             f"Queued sockets: {_number(tcp_queues.get('queued_socket_count')):.0f}."],
+            hypotheses=["Inspect per-socket diagnostics, congestion-control state, peer receive windows and retransmission counters."],
+            confidence="medium",
+        ))
+
+    cpu_topology = extended.get("cpu", {}).get("topology", {})
+    per_core = [v for v in cpu.get("per_core_percent", {}).values() if isinstance(v, (int, float))]
+    if len(per_core) >= 2 and max(per_core) >= 90 and min(per_core) <= 40:
+        findings.append(_finding(
+            "cpu-per-core-imbalance", "medium", "CPU activity is uneven across online cores",
+            "At least one logical CPU is heavily occupied while another is mostly idle. Aggregate utilization can hide affinity or serial-work bottlenecks.",
+            [f"Per-core busy range: {min(per_core):.1f}%–{max(per_core):.1f}% across {len(per_core)} observed CPUs.",
+             f"Online logical CPUs: {cpu_topology.get('online_count', len(per_core))}."],
+            hypotheses=["Inspect thread affinity, single-threaded critical paths, IRQ placement and NUMA locality."],
+            confidence="medium",
+        ))
+
+    old_irqs = old_extended.get("cpu", {}).get("interrupts", {}).get("per_cpu", {})
+    new_irqs = extended.get("cpu", {}).get("interrupts", {}).get("per_cpu", {})
+    irq_deltas = {key: max(0, _number(value) - _number(old_irqs.get(key)))
+                  for key, value in new_irqs.items()} if previous else {}
+    irq_values = list(irq_deltas.values())
+    if len(irq_values) >= 2 and sum(irq_values) >= 1000 and min(irq_values) == 0 and max(irq_values) >= 1000:
+        findings.append(_finding(
+            "cpu-interrupt-imbalance", "info", "Interrupt activity is concentrated on a subset of CPUs",
+            "Cumulative interrupt counters changed unevenly across CPUs. This can be normal for device-specific IRQ affinity and is not itself proof of a bottleneck.",
+            [f"Per-CPU IRQ delta range: {min(irq_values):.0f}–{max(irq_values):.0f}."],
+            hypotheses=["Compare /proc/interrupts with NIC/storage queue affinity and irqbalance policy."],
+            confidence="low",
+        ))
+
+    # Extended memory pressure and capacity evidence.
+    memory_ext = extended.get("memory", {})
+    total_ram = _number(mem.get("MemTotal"))
+    dirty_writeback = _number(memory_ext.get("dirty_writeback_bytes"))
+    if total_ram and dirty_writeback >= max(256 * 1024 * 1024, total_ram * .05) and io_psi >= 2:
+        findings.append(_finding(
+            "memory-dirty-writeback", "medium", "Dirty pages and writeback are elevated during I/O stalls",
+            "Dirty plus writeback page counts occupy a material share of RAM while I/O PSI indicates tasks are waiting.",
+            [f"Dirty plus writeback: {dirty_writeback / 1048576:.1f} MiB ({100 * dirty_writeback / total_ram:.1f}% of RAM).",
+             f"Writeback bytes: {_number(memory_ext.get('writeback_bytes')) / 1048576:.1f} MiB.",
+             f"I/O PSI some avg10: {io_psi:.2f}%."],
+            hypotheses=["Inspect writeback throttling, filesystem behavior, storage latency and application sync/write patterns."],
+            confidence="medium",
+        ))
+
+    slab_bytes = _number(memory_ext.get("slab_total_active_bytes"))
+    if total_ram and slab_bytes >= total_ram * .25:
+        findings.append(_finding(
+            "memory-slab-dominance", "medium", "Kernel slab allocations occupy a large share of RAM",
+            "The largest visible active slab caches account for at least one quarter of reported physical memory. This is kernel memory, not process RSS.",
+            [f"Active slab bytes (parsed caches): {slab_bytes / 1048576:.1f} MiB.",
+             f"Share of MemTotal: {100 * slab_bytes / total_ram:.1f}%."],
+            hypotheses=["Inspect top slab cache names, object churn, filesystem metadata and networking workload before diagnosing a kernel leak."],
+            confidence="medium",
+        ))
+
+    hugepages = memory_ext.get("hugepages", {})
+    huge_total = _number(hugepages.get("total"))
+    huge_free = _number(hugepages.get("free"))
+    if huge_total > 0 and huge_free == 0:
+        findings.append(_finding(
+            "memory-hugepage-pool-empty", "info", "Configured hugepage pool has no free pages",
+            "The reserved hugepage pool is fully allocated. This matters only to workloads configured to require hugepages; ordinary page allocation may be unaffected.",
+            [f"HugePages_Total: {huge_total:g}.", f"HugePages_Free: {huge_free:g}.",
+             f"Hugepage size: {_number(hugepages.get('size_kb')):g} KiB."],
+            hypotheses=["Check the workload's hugepage configuration, reservations and hugetlb cgroup limits."],
+            confidence="medium",
+        ))
+
+    system_limits = extended.get("system", {}).get("limits", {})
+    file_nr = system_limits.get("file_nr", [])
+    file_max = _number(system_limits.get("file_max"))
+    if isinstance(file_nr, list) and len(file_nr) >= 1 and file_max > 0:
+        file_usage = 100 * _number(file_nr[0]) / file_max
+        if file_usage >= 85:
+            findings.append(_finding(
+                "system-file-descriptor-capacity", "high" if file_usage >= 95 else "medium",
+                "System-wide file handle capacity is running low",
+                "Allocated file handles are approaching the kernel file-max limit. Applications may fail to open files or sockets.",
+                [f"Allocated file handles: {_number(file_nr[0]):.0f} of {file_max:.0f} ({file_usage:.1f}%)."],
+                hypotheses=["Identify services with unusually high descriptor counts and inspect leaks or connection pooling."],
+                confidence="high",
+            ))
+
+    load_entities = _number(extended.get("system", {}).get("limits", {}).get("threads_max"))
+    load_total = _number(extended.get("system", {}).get("loadavg", {}).get("total_entities"))
+    if load_entities > 0 and load_total / load_entities >= .85:
+        findings.append(_finding(
+            "system-thread-capacity", "high", "System task count is approaching threads-max",
+            "The load-average task count is nearing the kernel threads-max limit; new threads or processes may fail to start.",
+            [f"Loadavg task count: {load_total:.0f} of threads-max {load_entities:.0f} ({100 * load_total / load_entities:.1f}%)."],
+            hypotheses=["Inspect runaway thread creation, worker pools and process supervisor limits."],
+            confidence="high",
+        ))
+
+    cgroup_extended = extended.get("cgroups", {})
+    pids_current = _number(cgroup_extended.get("pids_current"))
+    pids_max_raw = cgroup_extended.get("pids_max")
+    pids_max = _number(pids_max_raw, -1)
+    if pids_current > 0 and pids_max > 0 and pids_current / pids_max >= .9:
+        findings.append(_finding(
+            "cgroup-pids-limit", "high", "Cgroup task limit is nearly exhausted",
+            "The observed cgroup is close to its pids.max limit. Forks and thread creation can fail even when host capacity remains.",
+            [f"Cgroup pids.current: {pids_current:.0f}.", f"Cgroup pids.max: {pids_max:.0f}.",
+             f"Limit utilization: {100 * pids_current / pids_max:.1f}%."],
+            hypotheses=["Inspect thread counts, process churn and the configured container/service task limit."],
+            confidence="high",
         ))
 
     ctx = _number(cpu.get("context_switches_per_second"))

@@ -19,6 +19,59 @@ class TraceCliTests(unittest.TestCase):
         args = build_parser().parse_args(["monitor", "--duration", "0"])
         self.assertEqual(args.duration, 0)
 
+    def test_extended_command_parses_json_mode(self):
+        args = build_parser().parse_args(["extended", "--json"])
+        self.assertEqual(args.command, "extended")
+        self.assertTrue(args.json)
+
+    def test_extended_command_serializes_inventory(self):
+        sample = {"extended": {"cpu": {"topology": {"online_count": 8}},
+                               "network": {"softnet": {"totals": {"dropped": 2}}},
+                               "memory": {"hugepages": {"total": 4}},
+                               "storage": {"devices": {}, "mounts": []},
+                               "system": {"limits": {"pid_max": 32768}}}}
+        output = io.StringIO()
+        with patch("resource_autopsy.cli._latest_context", return_value=(sample, [], None)):
+            with redirect_stdout(output):
+                rc = main(["extended", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(output.getvalue())
+        self.assertEqual(data["cpu"]["topology"]["online_count"], 8)
+
+    def test_history_command_reports_database_stats(self):
+        from unittest.mock import Mock
+        fake = Mock()
+        fake.stats.return_value = {"snapshots": 12, "database_bytes": 4096, "wal_bytes": 1024, "shm_bytes": 512}
+        output = io.StringIO()
+        with patch("resource_autopsy.cli._store", return_value=fake):
+            with redirect_stdout(output):
+                rc = main(["history", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(output.getvalue())["snapshots"], 12)
+
+    def test_verify_command_returns_nonzero_when_database_is_degraded(self):
+        from unittest.mock import Mock
+        fake = Mock()
+        fake.verify.return_value = {"status": "degraded", "sqlite_check": "ok",
+                                    "rows_checked": 2, "corrupt_rows": [{"id": 7, "error": "bad checksum"}]}
+        output = io.StringIO()
+        with patch("resource_autopsy.cli._store", return_value=fake):
+            with redirect_stdout(output):
+                rc = main(["verify", "--json"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(output.getvalue())["corrupt_rows"][0]["id"], 7)
+
+    def test_verify_command_returns_zero_for_clean_database(self):
+        from unittest.mock import Mock
+        fake = Mock()
+        fake.verify.return_value = {"status": "ok", "sqlite_check": "ok",
+                                    "rows_checked": 2, "corrupt_rows": []}
+        output = io.StringIO()
+        with patch("resource_autopsy.cli._store", return_value=fake):
+            with redirect_stdout(output):
+                rc = main(["verify", "--json"])
+        self.assertEqual(rc, 0)
+
     def test_devices_and_interfaces_commands_parse(self):
         devices = build_parser().parse_args(["devices", "--limit", "5", "--json"])
         interfaces = build_parser().parse_args(["interfaces", "--limit", "7", "--json"])

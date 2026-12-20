@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from .extended import collect_extended
+
 SCHEMA_VERSION = 1
 
 
@@ -838,6 +840,8 @@ def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/s
         net["process_attribution"] = read_process_socket_owners(proc, processes)
     else:
         net["process_attribution"] = {"enabled": False, "reason": "Pass --network-attribution to map visible process socket ownership."}
+    cgroups = _cgroups(proc, sys)
+    extended = collect_extended(proc, sys, cpu, net, disk, cgroups)
     elapsed_total = max(0.001, time.monotonic() - started)
     return {"schema_version": SCHEMA_VERSION, "timestamp": time.time(),
             "host": {"hostname": socket.gethostname(), "kernel": platform.release(),
@@ -847,7 +851,7 @@ def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/s
                        "process_limit": process_limit, "process_records": len(processes), "processes_scanned": max(process_count_a, process_count_b),
                        "process_scan_truncated": process_truncated_a or process_truncated_b},
             "cpu": cpu, "memory": memory, "disk": disk, "network": net,
-            "cgroups": _cgroups(proc, sys), "processes": processes,
+            "cgroups": cgroups, "extended": extended, "processes": processes,
             "collector": {"backend": "procfs+sysfs", "ebpf": {"backend_enabled": False,
              "bpftrace_present": shutil.which("bpftrace") is not None,
              "kernel_btf_present": (sys / "kernel" / "btf" / "vmlinux").exists(),

@@ -50,6 +50,59 @@ class HistoryStoreTests(unittest.TestCase):
                 store.import_jsonl(path)
 
 
+    def test_store_rejects_non_finite_snapshot_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = HistoryStore(Path(tmp) / "history.db")
+            with self.assertRaises(ValueError):
+                store.add({"schema_version": 1, "timestamp": float("nan"), "host": {}})
+
+    def test_import_rejects_non_finite_json_and_keeps_import_atomic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.jsonl"
+            path.write_text(json.dumps(snap(10)) + "\\n" +
+                            '{"schema_version":1,"timestamp":NaN,"host":{}}\\n')
+            store = HistoryStore(Path(tmp) / "history.db")
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                store.import_jsonl(path)
+            self.assertEqual(store.count(), 0)
+
+    def test_import_validates_entire_stream_before_inserting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.jsonl"
+            path.write_text(json.dumps(snap(10)) + "\\n" +
+                            '{"schema_version":99,"timestamp":11}\\n')
+            store = HistoryStore(Path(tmp) / "history.db")
+            with self.assertRaises(ValueError):
+                store.import_jsonl(path)
+            self.assertEqual(store.count(), 0)
+
+    def test_verify_checks_sqlite_and_all_snapshot_payloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = HistoryStore(Path(tmp) / "history.db")
+            store.add(snap(time.time()))
+            result = store.verify()
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual(result["sqlite_check"], "ok")
+            self.assertEqual(result["rows_checked"], 1)
+            self.assertEqual(result["corrupt_rows"], [])
+
+    def test_verify_reports_corrupt_payloads_without_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = HistoryStore(Path(tmp) / "history.db")
+            with store._connection() as db:
+                db.execute("INSERT INTO snapshots(timestamp,host,payload) VALUES(?,?,?)",
+                           (time.time(), "broken", b"RA1not-zlib"))
+            result = store.verify()
+            self.assertEqual(result["status"], "degraded")
+            self.assertEqual(len(result["corrupt_rows"]), 1)
+
+    def test_stats_reports_wal_and_shared_memory_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = HistoryStore(Path(tmp) / "history.db")
+            stats = store.stats()
+            self.assertIn("wal_bytes", stats)
+            self.assertIn("shm_bytes", stats)
+
     def test_long_running_history_is_bounded_by_snapshot_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = HistoryStore(Path(tmp) / "history.db", max_snapshots=100)

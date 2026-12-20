@@ -50,6 +50,22 @@ def text_report(snapshot: dict[str, Any], findings: list[dict[str, Any]],
     frequency = cpu.get("frequency", {}).get("average_current_mhz")
     if frequency is not None:
         lines.append(f"  Frequency average current={frequency} MHz")
+    extended = snapshot.get("extended", {})
+    topology = extended.get("cpu", {}).get("topology", {})
+    if topology:
+        lines.append(f"  Topology  {topology.get('online_count', 0)} online / {topology.get('possible_count', 0)} possible CPUs; "
+                     f"{topology.get('physical_core_count', 'n/a')} physical cores")
+    softnet = extended.get("network", {}).get("softnet", {}).get("totals", {})
+    if softnet:
+        lines.append(f"  Net stack processed={softnet.get('processed', 0)} dropped={softnet.get('dropped', 0)} "
+                     f"time_squeeze={softnet.get('time_squeeze', 0)} (cumulative)")
+    tcp_queues = extended.get("network", {}).get("tcp_queues", {})
+    if tcp_queues:
+        lines.append(f"  TCP queues TX={tcp_queues.get('tx_queue_bytes', 0)} B RX={tcp_queues.get('rx_queue_bytes', 0)} B")
+    limits = extended.get("system", {}).get("limits", {})
+    if limits:
+        lines.append(f"  Kernel caps pid_max={limits.get('pid_max', 'n/a')} threads_max={limits.get('threads_max', 'n/a')} "
+                     f"file_max={limits.get('file_max', 'n/a')}")
     lines.append("INVESTIGATION FINDINGS")
     if not findings:
         lines.append("  No configured investigation threshold was crossed in this sample. This is not proof that no performance issue exists.")
@@ -112,7 +128,10 @@ def html_report(snapshot: dict[str, Any], findings: list[dict[str, Any]], histor
         _svg_sparkline([_finite_number(s.get("cpu", {}).get("utilization_percent")) for s in history], "CPU busy (%)"),
         _svg_sparkline([_finite_number(s.get("memory", {}).get("used_percent")) for s in history], "RAM used (%)"),
         _svg_sparkline([_finite_number(s.get("memory", {}).get("pressure", {}).get("some", {}).get("avg10")) for s in history], "Memory PSI some avg10 (%)"),
-        _svg_sparkline([_finite_number(s.get("disk", {}).get("pressure", {}).get("some", {}).get("avg10")) for s in history], "I/O PSI some avg10 (%)")])
+        _svg_sparkline([_finite_number(s.get("disk", {}).get("pressure", {}).get("some", {}).get("avg10")) for s in history], "I/O PSI some avg10 (%)"),
+        _svg_sparkline([_finite_number(s.get("extended", {}).get("network", {}).get("softnet", {}).get("totals", {}).get("dropped")) for s in history], "Cumulative softnet drops"),
+        _svg_sparkline([_finite_number(s.get("extended", {}).get("network", {}).get("tcp_queues", {}).get("tx_queue_bytes")) for s in history], "TCP transmit queue bytes"),
+        _svg_sparkline([_finite_number(s.get("extended", {}).get("memory", {}).get("dirty_writeback_bytes")) / 1048576 for s in history], "Dirty + writeback MiB")])
     finding_html = "".join(f'<article class="finding {html.escape(f["severity"])}"><h3>{html.escape(f["severity"].upper())} · {html.escape(f["title"])}</h3><p>{html.escape(f["summary"])}</p><h4>Measured facts</h4><ul>{"".join("<li>"+html.escape(x)+"</li>" for x in f["evidence"]["measured_facts"])}</ul><h4>Correlations</h4><ul>{"".join("<li>"+html.escape(x)+"</li>" for x in f["evidence"]["statistical_correlations"])}</ul><h4>Unverified hypotheses</h4><ul>{"".join("<li>"+html.escape(x)+"</li>" for x in f["evidence"]["unverified_hypotheses"])}</ul></article>' for f in findings)
     if not findings:
         finding_html = '<p>No configured investigation threshold was crossed. This does not prove the absence of a performance problem.</p>'
@@ -136,7 +155,11 @@ def dashboard(snapshot: dict[str, Any], findings: list[dict[str, Any]], count: i
            "=" * 76, f"CPU     {_bar(float(cpu.get('utilization_percent') or 0))}  run queue {cpu.get('run_queue')}  steal {cpu.get('steal_percent', 'n/a')}%",
            f"RAM     {_bar(float(mem.get('used_percent') or 0))}  PSI some {_psi_text(mem)}%",
            f"I/O PSI some {snapshot.get('disk', {}).get('pressure', {}).get('some', {}).get('avg10', 'n/a')}%    CPU PSI some {cpu.get('pressure', {}).get('some', {}).get('avg10', 'n/a')}%",
-           f"Recorded snapshots: {count}  | DB: {db_path}", "", "CURRENT FINDINGS"]
+           f"Recorded snapshots: {count}  | DB: {db_path}",
+           f"IRQ {snapshot.get('extended', {}).get('cpu', {}).get('irq_total', 'n/a')} | "
+           f"softnet drops {snapshot.get('extended', {}).get('network', {}).get('softnet', {}).get('totals', {}).get('dropped', 'n/a')} | "
+           f"TCP queued TX {snapshot.get('extended', {}).get('network', {}).get('tcp_queues', {}).get('tx_queue_bytes', 'n/a')} B",
+           "", "CURRENT FINDINGS"]
     if not findings:
         out.append("  No configured thresholds crossed. Absence of findings is not proof of health.")
     for f in findings[:6]:
