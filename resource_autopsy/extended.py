@@ -355,7 +355,7 @@ def read_memory_extended(proc: Path, sys: Path) -> dict[str, Any]:
     slab_lines = _read(proc / "slabinfo").splitlines()[2:]
     for line in slab_lines:
         fields = line.split()
-        if len(fields) < 7:
+        if len(fields) < 6:
             continue
         active, total, size = _int(fields[1]), _int(fields[2]), _int(fields[3])
         slab.append({"name": fields[0], "active_objects": active, "total_objects": total,

@@ -148,7 +148,7 @@ class ExtendedTelemetryTests(unittest.TestCase):
                 path.write_text(value)
             result = read_network_sysctls(root)
         self.assertEqual(result["somaxconn"], 4096)
-        self.assertEqual(result["tcp_rmem_min"], [4096, 131072, 6291456])
+        self.assertEqual(result["tcp_rmem"], [4096, 131072, 6291456])
         self.assertEqual(result["tcp_syncookies"], 1)
         self.assertEqual(result["ip_local_port_range"], [32768, 60999])
 

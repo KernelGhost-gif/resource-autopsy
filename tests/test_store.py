@@ -59,8 +59,8 @@ class HistoryStoreTests(unittest.TestCase):
     def test_import_rejects_non_finite_json_and_keeps_import_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.jsonl"
-            path.write_text(json.dumps(snap(10)) + "\\n" +
-                            '{"schema_version":1,"timestamp":NaN,"host":{}}\\n')
+            path.write_text(json.dumps(snap(10)) + "\n" +
+                            '{"schema_version":1,"timestamp":NaN,"host":{}}\n')
             store = HistoryStore(Path(tmp) / "history.db")
             with self.assertRaisesRegex(ValueError, "non-finite"):
                 store.import_jsonl(path)
@@ -69,8 +69,8 @@ class HistoryStoreTests(unittest.TestCase):
     def test_import_validates_entire_stream_before_inserting(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.jsonl"
-            path.write_text(json.dumps(snap(10)) + "\\n" +
-                            '{"schema_version":99,"timestamp":11}\\n')
+            path.write_text(json.dumps(snap(10)) + "\n" +
+                            '{"schema_version":99,"timestamp":11}\n')
             store = HistoryStore(Path(tmp) / "history.db")
             with self.assertRaises(ValueError):
                 store.import_jsonl(path)

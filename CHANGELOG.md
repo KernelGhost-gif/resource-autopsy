@@ -2,6 +2,8 @@
 
 ## 0.6.0
 
+- Correct the slabinfo fixture shape, use the canonical TCP receive-buffer key and ensure JSONL import fixtures contain actual line boundaries.
+
 - Add 120 documented extended telemetry points spanning CPU topology, IRQ/softirq, softnet, socket queues, protocol counters, kernel sysctls, hugepages, THP, KSM, NUMA, slab, buddy allocator, block queue geometry, mount flags, kernel limits and cgroup controls.
 - Add the `autopsy extended` structured inventory command and expand doctor checks for interrupt, softirq, softnet, slab and buddy interfaces.
 - Add ten conservative investigation paths for receive backlog loss/budget exhaustion, TCP queue/listen overflow, per-core and IRQ imbalance, dirty/writeback pressure, slab dominance, empty hugepage pools, system handle/task ceilings and cgroup pids limits.
