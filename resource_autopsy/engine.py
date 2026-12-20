@@ -208,8 +208,31 @@ def investigate(snapshot: dict[str, Any], previous: dict[str, Any] | None = None
         if busiest:
             facts.append(f"Highest observed device busy time: {busiest[0][0]} at {max_busy:.1f}%.")
             facts.append(f"Device read/write rates: {busiest[0][1].get('read_bytes_per_second', 0):.0f}/{busiest[0][1].get('write_bytes_per_second', 0):.0f} B/s.")
+        io_processes = sorted(
+            snapshot.get("processes", []),
+            key=lambda p: (_number(p.get("read_bytes_per_second")) +
+                           _number(p.get("write_bytes_per_second"))),
+            reverse=True,
+        )
+        attributed = 0
+        for process in io_processes:
+            read_rate = max(0.0, _number(process.get("read_bytes_per_second")))
+            write_rate = max(0.0, _number(process.get("write_bytes_per_second")))
+            if read_rate + write_rate <= 0:
+                continue
+            facts.append(
+                f"PID {process.get('pid')} {process.get('name')}: procfs read/write rates "
+                f"{read_rate:.0f}/{write_rate:.0f} B/s."
+            )
+            attributed += 1
+            if attributed >= 3:
+                break
+        if attributed:
+            facts.append("Process rates are attribution candidates from the retained, visible PID set; they do not prove which process caused storage stalls.")
+        if snapshot.get("sample", {}).get("process_scan_truncated"):
+            facts.append("The process scan reached its configured cap; additional PIDs may not be represented.")
         findings.append(_finding("storage-bottleneck", "high", "Storage I/O pressure",
-            "I/O stall time or device busy time is high enough to investigate storage latency and queueing.", facts,
+            "I/O stall time or device busy time is high enough to investigate storage latency and queueing. Listed process I/O rates are measured attribution candidates, not causal proof.", facts,
             ["PSI and/or device utilization indicate storage-side waiting; busy time alone is not proof of slow media."],
             ["Queue depth, synchronous I/O, a saturated device, or a network-backed filesystem may be responsible."], "medium",
             ["I/O waiting is a likely contributor to task delay during this sample."]))

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from resource_autopsy.collectors import (_cpu_rate, _process_rates, parse_psi,
+from resource_autopsy.collectors import (_cpu_rate, _process_rates, _select_processes, parse_psi,
     read_cpu_stat, read_meminfo, read_netdev, read_processes, read_process_counters, collect_snapshot, read_process_socket_owners)
 
 
@@ -53,6 +53,22 @@ class CollectorParsingTests(unittest.TestCase):
         result = _process_rates(before, after, 1)
         self.assertEqual(result[0]["cpu_percent"], 0)
         self.assertEqual(result[0]["read_bytes_per_second"], 0)
+
+    def test_process_retention_preserves_cpu_io_and_memory_leaders(self):
+        processes = [
+            {"pid": 1, "starttime_ticks": 11, "cpu_percent": 90, "rss_bytes": 100,
+             "read_bytes_per_second": 0, "write_bytes_per_second": 0},
+            {"pid": 2, "starttime_ticks": 22, "cpu_percent": 5, "rss_bytes": 200,
+             "read_bytes_per_second": 2_000_000, "write_bytes_per_second": 3_000_000},
+            {"pid": 3, "starttime_ticks": 33, "cpu_percent": 10, "rss_bytes": 900,
+             "read_bytes_per_second": 0, "write_bytes_per_second": 0},
+            {"pid": 4, "starttime_ticks": 44, "cpu_percent": 1, "rss_bytes": 1,
+             "read_bytes_per_second": 1, "write_bytes_per_second": 1},
+        ]
+        selected = _select_processes(processes, 3)
+        self.assertEqual({p["pid"] for p in selected}, {1, 2, 3})
+        self.assertLessEqual(len(_select_processes(processes, 2)), 2)
+        self.assertEqual(_select_processes(processes, 1)[0]["pid"], 1)
 
     def test_process_stat_handles_parentheses_in_name(self):
         with tempfile.TemporaryDirectory() as tmp:

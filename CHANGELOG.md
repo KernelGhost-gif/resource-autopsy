@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Preserve CPU, process-I/O and resident-memory leaders in bounded snapshots so I/O-heavy processes remain visible to `processes --sort io`.
+- Add measured per-process read/write rate candidates to storage-pressure findings, explicitly separated from causal claims.
+- Correct the snapshot metadata description of the optional BCC/eBPF trace command.
+
 ## 0.3.0
 
 - Add optional BCC/eBPF tracing for scheduler wake-to-run delay, TCP successful send/receive bytes by process, block request latency and mutex/rwsem slow-path waits.

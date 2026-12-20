@@ -70,6 +70,21 @@ class InvestigationTests(unittest.TestCase):
         self.assertIn("Measured facts", html)
 
 
+    def test_storage_pressure_includes_process_io_candidates_without_claiming_causality(self):
+        current = sample(io_psi=12)
+        current["processes"] = [
+            {"pid": 77, "name": "writer", "read_bytes_per_second": 1024,
+             "write_bytes_per_second": 3 * 1024 * 1024},
+            {"pid": 88, "name": "reader", "read_bytes_per_second": 2 * 1024 * 1024,
+             "write_bytes_per_second": 0},
+        ]
+        finding = next(x for x in investigate(current) if x["code"] == "storage-bottleneck")
+        facts = finding["evidence"]["measured_facts"]
+        self.assertTrue(any("PID 77 writer" in fact for fact in facts))
+        self.assertTrue(any("PID 88 reader" in fact for fact in facts))
+        self.assertTrue(any("do not prove" in fact for fact in facts))
+        self.assertEqual(finding["confidence"], "medium")
+
     def test_network_drop_finding_uses_measured_interface_delta(self):
         current = sample()
         current["network"]["interfaces"] = {"eth0": {"rx_drops_delta": 3, "tx_drops_delta": 0,

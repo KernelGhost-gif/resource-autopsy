@@ -279,6 +279,46 @@ def _process_rates(before: list[dict[str, Any]], after: list[dict[str, Any]], el
     return output
 
 
+def _select_processes(process_rates: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Retain leaders across CPU, storage I/O and resident memory within a hard bound."""
+    retained = max(1, min(int(limit), 10000))
+    rankings = (
+        sorted(process_rates, key=lambda p: _number_for_selection(p.get("cpu_percent")), reverse=True),
+        sorted(process_rates, key=lambda p: (
+            _number_for_selection(p.get("read_bytes_per_second")) +
+            _number_for_selection(p.get("write_bytes_per_second"))
+        ), reverse=True),
+        sorted(process_rates, key=lambda p: _number_for_selection(p.get("rss_bytes")), reverse=True),
+    )
+    selected: dict[tuple[int, int], dict[str, Any]] = {}
+    positions = [0, 0, 0]
+    while len(selected) < retained:
+        added = False
+        for index, ranking in enumerate(rankings):
+            while positions[index] < len(ranking):
+                row = ranking[positions[index]]
+                positions[index] += 1
+                identity = (int(row.get("pid", -1)), int(row.get("starttime_ticks", -1)))
+                if identity in selected:
+                    continue
+                selected[identity] = row
+                added = True
+                break
+            if len(selected) >= retained:
+                break
+        if not added:
+            break
+    return list(selected.values())
+
+
+def _number_for_selection(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return number if number > 0 else 0.0
+
+
 def read_process_socket_owners(proc: Path, processes: list[dict[str, Any]]) -> dict[str, Any]:
     """Map visible socket inodes to selected PIDs; this is ownership, not byte accounting."""
     inode_protocol: dict[str, str] = {}
@@ -633,18 +673,9 @@ def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/s
             "pressure": io_pressure}
     process_rates = _process_rates(proc_a, proc_b, elapsed)
     retained = max(1, min(process_limit, 10000))
-    # Reserve half the process slots for CPU consumers and half for resident-memory leaders.
-    import heapq
-    cpu_candidates = heapq.nlargest((retained + 1) // 2, process_rates, key=lambda p: p["cpu_percent"])
-    mem_candidates = heapq.nlargest(retained // 2, process_rates, key=lambda p: p["rss_bytes"])
-    selected = {(p["pid"], p["starttime_ticks"]): p for p in cpu_candidates + mem_candidates}
-    if len(selected) < retained:
-        for p in heapq.nlargest(retained, process_rates, key=lambda p: p["cpu_percent"] + p["rss_bytes"] / max(1, os.sysconf("SC_PAGE_SIZE"))):
-            selected.setdefault((p["pid"], p["starttime_ticks"]), p)
-            if len(selected) >= retained:
-                break
+    selected = _select_processes(process_rates, retained)
     processes = []
-    for row in selected.values():
+    for row in selected:
         enriched = _parse_proc_stat(row["pid"], proc, details=True)
         if enriched and enriched["starttime_ticks"] == row["starttime_ticks"]:
             enriched.update({k: row[k] for k in ("cpu_percent", "read_bytes_per_second", "write_bytes_per_second")})
@@ -670,4 +701,4 @@ def collect_snapshot(proc_root: str | Path = "/proc", sys_root: str | Path = "/s
              "bpftrace_present": shutil.which("bpftrace") is not None,
              "kernel_btf_present": (sys / "kernel" / "btf" / "vmlinux").exists(),
              "bpffs_present": (sys / "fs" / "bpf").exists(),
-             "reason": "No eBPF collector backend is currently implemented; core collection does not require root or BPF privileges."}}}
+             "reason": "Snapshot collection stays procfs/sysfs-only; use the opt-in 'autopsy trace' command for BCC/eBPF probes."}}}
