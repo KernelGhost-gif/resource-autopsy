@@ -38,6 +38,23 @@ class TraceCliTests(unittest.TestCase):
         data = json.loads(output.getvalue())
         self.assertEqual(data["cpu"]["topology"]["online_count"], 8)
 
+    def test_doctor_treats_missing_extended_interfaces_as_optional(self):
+        from unittest.mock import Mock
+        fake = Mock()
+        fake.path = Path("/tmp/resource-autopsy-test.db")
+        output = io.StringIO()
+        def access(path, mode):
+            return str(path) != "/proc/slabinfo"
+        with patch("resource_autopsy.cli._store", return_value=fake):
+            with patch("resource_autopsy.cli.os.access", side_effect=access):
+                with redirect_stdout(output):
+                    rc = main(["doctor", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(output.getvalue())
+        self.assertEqual(data["status"], "ok")
+        slab = next(x for x in data["checks"] if x["name"] == "kernel slab metrics")
+        self.assertEqual(slab["status"], "unsupported")
+
     def test_history_command_reports_database_stats(self):
         from unittest.mock import Mock
         fake = Mock()

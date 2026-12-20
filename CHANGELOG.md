@@ -2,6 +2,8 @@
 
 ## 0.6.0
 
+- Keep extended procfs interfaces optional in `doctor`; permission-restricted slab/allocator files no longer downgrade the required collector health status.
+
 - Correct the slabinfo fixture shape, use the canonical TCP receive-buffer key and ensure JSONL import fixtures contain actual line boundaries.
 
 - Add 120 documented extended telemetry points spanning CPU topology, IRQ/softirq, softnet, socket queues, protocol counters, kernel sysctls, hugepages, THP, KSM, NUMA, slab, buddy allocator, block queue geometry, mount flags, kernel limits and cgroup controls.

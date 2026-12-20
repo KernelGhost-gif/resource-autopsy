@@ -42,14 +42,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks = []
     for name, path in (("procfs", proc / "stat"), ("memory metrics", proc / "meminfo"),
                        ("process metrics", proc / "self" / "stat"), ("disk metrics", proc / "diskstats"),
-                       ("network metrics", proc / "net" / "dev"),
-                       ("interrupt counters", proc / "interrupts"),
+                       ("network metrics", proc / "net" / "dev")):
+        checks.append({"name": name, "status": "ok" if os.access(path, os.R_OK) else "unavailable", "path": str(path)})
+    for name, path in (("interrupt counters", proc / "interrupts"),
                        ("softirq counters", proc / "softirqs"),
                        ("network backlog counters", proc / "net" / "softnet_stat"),
                        ("socket memory counters", proc / "net" / "sockstat"),
                        ("kernel slab metrics", proc / "slabinfo"),
                        ("allocator fragmentation metrics", proc / "buddyinfo")):
-        checks.append({"name": name, "status": "ok" if os.access(path, os.R_OK) else "unavailable", "path": str(path)})
+        checks.append({"name": name, "status": "available" if os.access(path, os.R_OK) else "unsupported", "path": str(path)})
     for resource in ("cpu", "memory", "io"):
         path = proc / "pressure" / resource
         exists = path.is_file()
