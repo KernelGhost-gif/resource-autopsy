@@ -2,6 +2,8 @@
 
 ## 0.5.0
 
+- Fix sysfs thermal trip-point type lookup so critical/hot trip metadata is retained alongside temperatures.
+
 - Extend diskstats parsing with discard and flush rates/latencies and add a dedicated per-device inspection command.
 - Add sysfs interface link properties and a separate interface-inspection command without collecting MAC addresses.
 - Add filesystem inode capacity, CPU user/system/iowait/steal breakdown, optional CPU frequency and thermal-zone telemetry.

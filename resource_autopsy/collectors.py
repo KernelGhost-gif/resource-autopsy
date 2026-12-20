@@ -235,7 +235,7 @@ def read_platform_telemetry(sys: Path) -> dict[str, Any]:
                 trip_millic = int(_read(trip).strip())
             except ValueError:
                 continue
-            type_path = trip.with_name(trip.name[:-5] + "type")
+            type_path = trip.with_name(trip.name[:-4] + "type")
             trip_points.append({"type": _read(type_path).strip() or "unknown",
                                 "celsius": round(trip_millic / 1000, 2)})
         zones.append({"zone": zone.name,
